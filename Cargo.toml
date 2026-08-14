@@ -17,6 +17,7 @@ gpui = { version = "=0.2.2", git = "https://github.com/zed-industries/zed", rev 
 ] }
 gpui-component = { version = "=0.5.1", git = "https://github.com/longbridge/gpui-component", rev = "0f0ab35233212f8f3277028995caf0c41e13ee6c" }
 gpui-component-assets = { version = "=0.5.1", git = "https://github.com/longbridge/gpui-component", rev = "0f0ab35233212f8f3277028995caf0c41e13ee6c" }
+ksni = { version = "=0.3.6", default-features = false, features = ["async-io", "blocking"] }
 smol = "=2.0.2"
 # The 0.38 line supports Rust 1.94; 0.39 requires Rust 1.95.
 sysinfo = "=0.38.0"

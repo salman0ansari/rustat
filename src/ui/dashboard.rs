@@ -1,14 +1,16 @@
 use std::{
     collections::VecDeque,
     path::PathBuf,
+    sync::mpsc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use gpui::{
-    App, AppContext as _, ClipboardItem, Context, Div, Entity, FocusHandle, Focusable as _, Hsla,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _, Subscription,
-    Window, div, linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, relative,
-    rgb,
+    AnyWindowHandle, App, AppContext as _, Bounds, ClipboardItem, Context, Div, Entity,
+    FocusHandle, Focusable as _, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
+    Render, Styled as _, Subscription, Window, WindowBounds, WindowDecorations, WindowHandle,
+    WindowKind, WindowOptions, div, linear_color_stop, linear_gradient, point,
+    prelude::FluentBuilder as _, px, relative, rgb, size,
 };
 use gpui_component::{
     ActiveTheme as _, Icon, IconName, Root, Sizable as _, StyledExt as _, TitleBar, WindowExt as _,
@@ -25,7 +27,8 @@ use gpui_component::{
 use smol::Timer;
 
 use crate::{
-    ConfigureProcessTable, FocusSearch, OpenAlerts, ToggleHistory, ToggleRecording,
+    ConfigureProcessTable, FocusSearch, OpenAlerts, ToggleHistory, ToggleHud, ToggleRecording,
+    desktop::{HudMetrics, TrayCommand},
     radar::{BottleneckReport, BottleneckSeverity, evaluate_bottleneck},
     recording::{
         AlertEvaluator, AlertEvent, AlertEventKind, AlertMetric, AlertSeverity, AlertThresholds,
@@ -39,6 +42,7 @@ use crate::{
     },
     ui::{
         connections::ConnectionTableDelegate,
+        hud::CompactHud,
         processes::{ProcessColumn, ProcessTableDelegate, ProcessTableLayout},
     },
 };
@@ -74,6 +78,11 @@ pub struct Dashboard {
     process_table: Entity<TableState<ProcessTableDelegate>>,
     connection_table: Entity<TableState<ConnectionTableDelegate>>,
     main_view: MainView,
+    main_window: AnyWindowHandle,
+    hud_window: Option<WindowHandle<Root>>,
+    hud_metrics: HudMetrics,
+    tray_sender: mpsc::Sender<TrayCommand>,
+    tray_receiver: mpsc::Receiver<TrayCommand>,
     search_input: Entity<InputState>,
     selected_process: Option<ProcessIdentity>,
     copied_process: Option<ProcessIdentity>,
@@ -90,9 +99,16 @@ pub struct Dashboard {
 }
 
 impl Dashboard {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        window: &mut Window,
+        hud_metrics: HudMetrics,
+        tray_sender: mpsc::Sender<TrayCommand>,
+        tray_receiver: mpsc::Receiver<TrayCommand>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window);
+        let main_window = window.window_handle();
         let settings = SettingsStore::load_default();
         let saved_columns = settings
             .get_list("process.columns")
@@ -161,6 +177,7 @@ impl Dashboard {
                 if this
                     .update(cx, |dashboard, cx| {
                         dashboard.apply_update(update, cx);
+                        dashboard.handle_tray_commands(cx);
                     })
                     .is_err()
                 {
@@ -176,6 +193,11 @@ impl Dashboard {
             process_table,
             connection_table,
             main_view: MainView::Processes,
+            main_window,
+            hud_window: None,
+            hud_metrics,
+            tray_sender,
+            tray_receiver,
             search_input,
             selected_process: None,
             copied_process: None,
@@ -190,6 +212,77 @@ impl Dashboard {
             settings,
             _subscriptions: subscriptions,
         }
+    }
+
+    fn handle_tray_commands(&mut self, cx: &mut Context<Self>) {
+        while let Ok(command) = self.tray_receiver.try_recv() {
+            match command {
+                TrayCommand::ShowDashboard => {
+                    let _ = self.main_window.update(cx, |_, window, _| {
+                        window.activate_window();
+                    });
+                }
+                TrayCommand::ToggleHud => self.toggle_hud(cx),
+                TrayCommand::Quit => cx.quit(),
+            }
+        }
+    }
+
+    fn toggle_hud(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.hud_window.take()
+            && handle
+                .update(cx, |_, window, _| window.remove_window())
+                .is_ok()
+        {
+            return;
+        }
+
+        let hud_size = size(px(430.), px(132.));
+        let display = cx.primary_display();
+        let window_bounds = display.as_ref().map_or_else(
+            || WindowBounds::centered(hud_size, cx),
+            |display| {
+                let margin = px(18.);
+                WindowBounds::Windowed(Bounds {
+                    origin: display.bounds().top_right() - point(hud_size.width + margin, -margin),
+                    size: hud_size,
+                })
+            },
+        );
+        let options = WindowOptions {
+            window_bounds: Some(window_bounds),
+            titlebar: None,
+            focus: false,
+            show: true,
+            kind: WindowKind::PopUp,
+            is_movable: true,
+            is_resizable: false,
+            is_minimizable: false,
+            display_id: display.map(|display| display.id()),
+            app_id: Some("rustat-hud".to_owned()),
+            window_min_size: Some(hud_size),
+            window_decorations: Some(WindowDecorations::Client),
+            ..Default::default()
+        };
+        let metrics = self.hud_metrics.clone();
+        let sender = self.tray_sender.clone();
+        match cx.open_window(options, move |window, cx| {
+            window.set_window_title("Rustat HUD");
+            let hud = cx.new(|cx| CompactHud::new(metrics, sender, cx));
+            cx.new(|cx| Root::new(hud, window, cx))
+        }) {
+            Ok(handle) => self.hud_window = Some(handle),
+            Err(error) => {
+                self.process_table.update(cx, |table, cx| {
+                    table
+                        .delegate_mut()
+                        .processes_mut()
+                        .mark_error(format!("Could not open the compact HUD: {error}"));
+                    cx.notify();
+                });
+            }
+        }
+        cx.notify();
     }
 
     fn on_table_event(
@@ -213,6 +306,7 @@ impl Dashboard {
     }
 
     fn apply_update(&mut self, update: PollUpdate, cx: &mut Context<Self>) {
+        self.hud_metrics.update(&update.metrics);
         let recorded = recorded_sample(&update.metrics);
         if self.alerts_enabled {
             for event in self
@@ -826,6 +920,10 @@ impl Dashboard {
     fn on_toggle_history(&mut self, _: &ToggleHistory, _: &mut Window, cx: &mut Context<Self>) {
         self.history_paused = !self.history_paused;
         cx.notify();
+    }
+
+    fn on_toggle_hud(&mut self, _: &ToggleHud, _: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_hud(cx);
     }
 
     fn on_toggle_recording(&mut self, _: &ToggleRecording, _: &mut Window, cx: &mut Context<Self>) {
@@ -2186,6 +2284,7 @@ impl Render for Dashboard {
             .size_full()
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_toggle_history))
+            .on_action(cx.listener(Self::on_toggle_hud))
             .on_action(cx.listener(Self::on_toggle_recording))
             .on_action(cx.listener(Self::on_focus_search))
             .on_action(cx.listener(Self::on_open_alerts))
@@ -2248,6 +2347,16 @@ impl Render for Dashboard {
                                         .tooltip("Chart history range · click for 60s, 5m, or 30m")
                                         .on_click(cx.listener(|dashboard, _, _, cx| {
                                             dashboard.cycle_history_range(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("toggle-compact-hud")
+                                        .label("HUD")
+                                        .small()
+                                        .ghost()
+                                        .tooltip("Toggle the compact always-on-top monitor")
+                                        .on_click(cx.listener(|dashboard, _, _, cx| {
+                                            dashboard.toggle_hud(cx);
                                         })),
                                 )
                                 .child(

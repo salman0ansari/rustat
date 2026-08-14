@@ -1,5 +1,6 @@
 #![cfg_attr(not(target_os = "linux"), allow(unused))]
 
+mod desktop;
 mod hardware;
 mod network;
 mod psi;
@@ -25,6 +26,7 @@ actions!(
     [
         Quit,
         ToggleHistory,
+        ToggleHud,
         ToggleRecording,
         FocusSearch,
         OpenAlerts,
@@ -59,12 +61,16 @@ fn main() {
         cx.bind_keys([
             KeyBinding::new("alt-f4", Quit, None),
             KeyBinding::new("ctrl-space", ToggleHistory, None),
+            KeyBinding::new("ctrl-shift-h", ToggleHud, None),
             KeyBinding::new("ctrl-r", ToggleRecording, None),
             KeyBinding::new("ctrl-f", FocusSearch, None),
             KeyBinding::new("ctrl-shift-a", OpenAlerts, None),
             KeyBinding::new("ctrl-,", ConfigureProcessTable, None),
         ]);
         cx.on_action(|_: &Quit, cx: &mut App| cx.quit());
+
+        let hud_metrics = desktop::HudMetrics::default();
+        let tray = desktop::start_tray(hud_metrics.clone());
 
         let window_options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(size(px(1280.), px(800.)), cx)),
@@ -75,9 +81,10 @@ fn main() {
         };
 
         cx.spawn(async move |cx| {
-            cx.open_window(window_options, |window, cx| {
+            cx.open_window(window_options, move |window, cx| {
                 window.set_window_title("Rustat");
-                let dashboard = cx.new(|cx| Dashboard::new(window, cx));
+                let dashboard = cx
+                    .new(|cx| Dashboard::new(window, hud_metrics, tray.sender, tray.receiver, cx));
                 cx.new(|cx| Root::new(dashboard, window, cx))
             })?;
             Ok::<_, anyhow::Error>(())
