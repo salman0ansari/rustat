@@ -1,6 +1,7 @@
 #![cfg_attr(not(target_os = "linux"), allow(unused))]
 
 mod hardware;
+mod network;
 mod psi;
 mod recording;
 mod settings;

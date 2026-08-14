@@ -12,6 +12,7 @@ use sysinfo::{
 };
 
 use crate::hardware::{GpuSnapshot, collect_gpus};
+use crate::network::{ConnectionSnapshot, collect_connections};
 use crate::psi::{PsiCollector, PsiSnapshot};
 
 pub const FORCE_KILL_GRACE: Duration = Duration::from_secs(3);
@@ -178,6 +179,7 @@ pub struct ProcessHistorySample {
 pub struct PollUpdate {
     pub metrics: MetricSnapshot,
     pub processes: Option<Vec<ProcessSnapshot>>,
+    pub connections: Option<Vec<ConnectionSnapshot>>,
 }
 
 #[derive(Debug, Default)]
@@ -286,7 +288,7 @@ impl SystemCollector {
         self.components.refresh(true);
 
         self.sequence += 1;
-        let processes = if self.sequence % 2 == 1 {
+        let (processes, connections) = if self.sequence % 2 == 1 {
             self.gpus = collect_gpus();
             let process_elapsed = now
                 .saturating_duration_since(self.last_process_sample)
@@ -305,9 +307,11 @@ impl SystemCollector {
                     .with_cwd(UpdateKind::OnlyIfNotSet)
                     .without_tasks(),
             );
-            Some(self.collect_processes(process_elapsed))
+            let processes = self.collect_processes(process_elapsed);
+            let connections = (self.sequence % 4 == 1).then(|| collect_connections(&processes));
+            (Some(processes), connections)
         } else {
-            None
+            (None, None)
         };
 
         let (received, transmitted) = self
@@ -392,6 +396,7 @@ impl SystemCollector {
                 pressure,
             },
             processes,
+            connections,
         }
     }
 

@@ -36,7 +36,10 @@ use crate::{
         ProcessSnapshot, ProcessViewMode, SystemCollector, SystemStats, format_decimal_bytes,
         format_rate,
     },
-    ui::processes::{ProcessColumn, ProcessTableDelegate, ProcessTableLayout},
+    ui::{
+        connections::ConnectionTableDelegate,
+        processes::{ProcessColumn, ProcessTableDelegate, ProcessTableLayout},
+    },
 };
 
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -44,6 +47,13 @@ const ALERT_EVENT_CAPACITY: usize = 100;
 const RECORDING_CAPACITY: usize = 86_400;
 const CARD_HEIGHT: f32 = 232.0;
 const SYSTEM_ROW_HEIGHT: f32 = 138.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum MainView {
+    #[default]
+    Processes,
+    Connections,
+}
 
 fn accent() -> Hsla {
     rgb(0xc96b35).into()
@@ -61,6 +71,8 @@ pub struct Dashboard {
     focus_handle: FocusHandle,
     stats: SystemStats,
     process_table: Entity<TableState<ProcessTableDelegate>>,
+    connection_table: Entity<TableState<ConnectionTableDelegate>>,
+    main_view: MainView,
     search_input: Entity<InputState>,
     selected_process: Option<ProcessIdentity>,
     copied_process: Option<ProcessIdentity>,
@@ -103,6 +115,12 @@ impl Dashboard {
             TableState::new(delegate, window, cx)
                 .col_selectable(false)
                 .row_selectable(true)
+                .col_movable(false)
+        });
+        let connection_table = cx.new(|cx| {
+            TableState::new(ConnectionTableDelegate::new(), window, cx)
+                .col_selectable(false)
+                .row_selectable(false)
                 .col_movable(false)
         });
 
@@ -155,6 +173,8 @@ impl Dashboard {
             focus_handle,
             stats: SystemStats::default(),
             process_table,
+            connection_table,
+            main_view: MainView::Processes,
             search_input,
             selected_process: None,
             copied_process: None,
@@ -213,6 +233,13 @@ impl Dashboard {
         let _ = self.recorder.record(recorded);
         self.stats
             .apply_with_history(update.metrics, !self.history_paused);
+        if let Some(connections) = update.connections {
+            self.connection_table.update(cx, |table, cx| {
+                table.delegate_mut().replace(connections);
+                table.refresh(cx);
+                cx.notify();
+            });
+        }
         if let Some(processes) = update.processes {
             self.process_table.update(cx, |table, cx| {
                 table.delegate_mut().processes_mut().replace_with_history(
@@ -1547,6 +1574,39 @@ impl Dashboard {
             )
     }
 
+    fn render_main_view_switch(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex()
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().border)
+            .child(
+                Button::new("show-processes")
+                    .label("Processes")
+                    .small()
+                    .ghost()
+                    .when(self.main_view == MainView::Processes, |button| {
+                        button.primary()
+                    })
+                    .on_click(cx.listener(|dashboard, _, _, cx| {
+                        dashboard.main_view = MainView::Processes;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("show-connections")
+                    .label("Connections")
+                    .small()
+                    .ghost()
+                    .when(self.main_view == MainView::Connections, |button| {
+                        button.primary()
+                    })
+                    .on_click(cx.listener(|dashboard, _, _, cx| {
+                        dashboard.main_view = MainView::Connections;
+                        cx.notify();
+                    })),
+            )
+    }
+
     fn render_processes(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (total, visible, exited, feedback, view_mode, layout_label, inspector) = {
             let table = self.process_table.read(cx);
@@ -1623,6 +1683,7 @@ impl Dashboard {
                     .child(
                         h_flex()
                             .gap_2()
+                            .child(self.render_main_view_switch(cx))
                             .child(
                                 h_flex()
                                     .rounded_md()
@@ -1743,6 +1804,52 @@ impl Dashboard {
                     .when_some(inspector, |panel, (process, history)| {
                         panel.child(self.render_process_inspector(process, history, cx))
                     }),
+            )
+    }
+
+    fn render_connections(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let count = self.connection_table.read(cx).delegate().len();
+        v_flex()
+            .flex_1()
+            .min_h(px(180.))
+            .overflow_hidden()
+            .rounded_lg()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().secondary)
+            .child(
+                h_flex()
+                    .h_12()
+                    .px_3()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(div().font_semibold().child("Network connections"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("{count} sockets")),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Ownership is limited by /proc permissions"),
+                            ),
+                    )
+                    .child(self.render_main_view_switch(cx)),
+            )
+            .child(
+                div().flex_1().h_full().overflow_hidden().child(
+                    Table::new(&self.connection_table)
+                        .bordered(false)
+                        .stripe(true)
+                        .small(),
+                ),
             )
     }
 }
@@ -2092,7 +2199,10 @@ impl Render for Dashboard {
                             .child(self.render_pressure_overview(cx))
                             .child(self.render_hardware_overview(cx)),
                     )
-                    .child(self.render_processes(cx)),
+                    .child(match self.main_view {
+                        MainView::Processes => self.render_processes(cx).into_any_element(),
+                        MainView::Connections => self.render_connections(cx).into_any_element(),
+                    }),
             )
             .children(sheet_layer)
             .children(dialog_layer)
