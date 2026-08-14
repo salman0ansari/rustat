@@ -13,44 +13,152 @@ use gpui_component::{
 use sysinfo::Signal;
 
 use crate::state::{
-    ProcessIdentity, ProcessList, SortColumn, SortDirection, memory_megabytes, signal_process,
+    ProcessIdentity, ProcessList, SortColumn, SortDirection, format_rate, memory_megabytes,
+    signal_process,
 };
 
-const COL_PID: usize = 0;
-const COL_NAME: usize = 1;
-const COL_CPU: usize = 2;
-const COL_MEMORY: usize = 3;
-const COL_STATUS: usize = 4;
-const COL_ACTION: usize = 5;
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub enum ProcessColumn {
+    Pid,
+    Name,
+    User,
+    Cpu,
+    Memory,
+    DiskRead,
+    DiskWrite,
+    Uptime,
+    Status,
+    Action,
+}
+
+impl ProcessColumn {
+    pub const OPTIONAL: [Self; 8] = [
+        Self::Pid,
+        Self::User,
+        Self::Cpu,
+        Self::Memory,
+        Self::DiskRead,
+        Self::DiskWrite,
+        Self::Uptime,
+        Self::Status,
+    ];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Pid => "pid",
+            Self::Name => "name",
+            Self::User => "user",
+            Self::Cpu => "cpu",
+            Self::Memory => "memory",
+            Self::DiskRead => "disk_read",
+            Self::DiskWrite => "disk_write",
+            Self::Uptime => "uptime",
+            Self::Status => "status",
+            Self::Action => "action",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Pid => "PID",
+            Self::Name => "Name",
+            Self::User => "User",
+            Self::Cpu => "CPU % / core",
+            Self::Memory => "RAM (MB)",
+            Self::DiskRead => "Disk read",
+            Self::DiskWrite => "Disk write",
+            Self::Uptime => "Uptime",
+            Self::Status => "Status",
+            Self::Action => "Action",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Some(match id {
+            "pid" => Self::Pid,
+            "name" => Self::Name,
+            "user" => Self::User,
+            "cpu" => Self::Cpu,
+            "memory" => Self::Memory,
+            "disk_read" => Self::DiskRead,
+            "disk_write" => Self::DiskWrite,
+            "uptime" => Self::Uptime,
+            "status" => Self::Status,
+            "action" => Self::Action,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessTableLayout {
+    Standard,
+    Compact,
+    Io,
+    Details,
+}
+
+impl ProcessTableLayout {
+    pub const ALL: [Self; 4] = [Self::Standard, Self::Compact, Self::Io, Self::Details];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "Standard",
+            Self::Compact => "Compact",
+            Self::Io => "I/O",
+            Self::Details => "Details",
+        }
+    }
+
+    pub fn columns(self) -> Vec<ProcessColumn> {
+        use ProcessColumn as C;
+        match self {
+            Self::Standard => vec![C::Pid, C::Name, C::Cpu, C::Memory, C::Status, C::Action],
+            Self::Compact => vec![C::Name, C::Cpu, C::Memory, C::Action],
+            Self::Io => vec![
+                C::Pid,
+                C::Name,
+                C::DiskRead,
+                C::DiskWrite,
+                C::Status,
+                C::Action,
+            ],
+            Self::Details => vec![
+                C::Pid,
+                C::Name,
+                C::User,
+                C::Cpu,
+                C::Memory,
+                C::Uptime,
+                C::Status,
+                C::Action,
+            ],
+        }
+    }
+}
 
 pub struct ProcessTableDelegate {
     processes: ProcessList,
+    active_columns: Vec<ProcessColumn>,
     columns: Vec<Column>,
 }
 
 impl ProcessTableDelegate {
-    pub fn new() -> Self {
+    pub fn with_column_ids(ids: &[&str]) -> Self {
+        let requested = ids
+            .iter()
+            .filter_map(|id| ProcessColumn::from_id(id))
+            .collect::<Vec<_>>();
+        let active_columns = normalize_columns(if requested.is_empty() {
+            ProcessTableLayout::Standard.columns()
+        } else {
+            requested
+        });
+        let columns = active_columns.iter().copied().map(build_column).collect();
         Self {
             processes: ProcessList::default(),
-            columns: vec![
-                Column::new("pid", "PID").width(76.).sortable().text_right(),
-                Column::new("name", "Name").width(320.).sortable(),
-                Column::new("cpu", "CPU % / core")
-                    .width(114.)
-                    .sortable()
-                    .text_right()
-                    .sort(ColumnSort::Descending),
-                Column::new("memory", "RAM (MB)")
-                    .width(112.)
-                    .sortable()
-                    .text_right(),
-                Column::new("status", "Status").width(130.).sortable(),
-                Column::new("action", "Action")
-                    .width(112.)
-                    .text_right()
-                    .resizable(false)
-                    .movable(false),
-            ],
+            active_columns,
+            columns,
         }
     }
 
@@ -60,6 +168,43 @@ impl ProcessTableDelegate {
 
     pub fn processes_mut(&mut self) -> &mut ProcessList {
         &mut self.processes
+    }
+
+    pub fn active_columns(&self) -> &[ProcessColumn] {
+        &self.active_columns
+    }
+
+    pub fn set_layout(&mut self, layout: ProcessTableLayout) {
+        self.set_columns(layout.columns());
+    }
+
+    pub fn toggle_column(&mut self, column: ProcessColumn, visible: bool) {
+        if matches!(column, ProcessColumn::Name | ProcessColumn::Action) {
+            return;
+        }
+        let mut columns = self.active_columns.clone();
+        if visible && !columns.contains(&column) {
+            columns.push(column);
+        } else if !visible {
+            columns.retain(|candidate| *candidate != column);
+        }
+        self.set_columns(columns);
+    }
+
+    pub fn matching_layout(&self) -> Option<ProcessTableLayout> {
+        ProcessTableLayout::ALL
+            .into_iter()
+            .find(|layout| layout.columns() == self.active_columns)
+    }
+
+    fn set_columns(&mut self, columns: Vec<ProcessColumn>) {
+        self.active_columns = normalize_columns(columns);
+        self.columns = self
+            .active_columns
+            .iter()
+            .copied()
+            .map(build_column)
+            .collect();
     }
 
     fn open_signal_dialog(
@@ -183,13 +328,17 @@ impl TableDelegate for ProcessTableDelegate {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) {
-        let column = match col_ix {
-            COL_PID => SortColumn::Pid,
-            COL_NAME => SortColumn::Name,
-            COL_CPU => SortColumn::Cpu,
-            COL_MEMORY => SortColumn::Memory,
-            COL_STATUS => SortColumn::Status,
-            _ => return,
+        let column = match self.active_columns.get(col_ix) {
+            Some(ProcessColumn::Pid) => SortColumn::Pid,
+            Some(ProcessColumn::Name) => SortColumn::Name,
+            Some(ProcessColumn::User) => SortColumn::User,
+            Some(ProcessColumn::Cpu) => SortColumn::Cpu,
+            Some(ProcessColumn::Memory) => SortColumn::Memory,
+            Some(ProcessColumn::DiskRead) => SortColumn::DiskRead,
+            Some(ProcessColumn::DiskWrite) => SortColumn::DiskWrite,
+            Some(ProcessColumn::Uptime) => SortColumn::Uptime,
+            Some(ProcessColumn::Status) => SortColumn::Status,
+            Some(ProcessColumn::Action) | None => return,
         };
         let direction = match sort {
             ColumnSort::Ascending => SortDirection::Ascending,
@@ -210,13 +359,13 @@ impl TableDelegate for ProcessTableDelegate {
             return div().into_any_element();
         };
 
-        match col_ix {
-            COL_PID => div()
+        match self.active_columns.get(col_ix) {
+            Some(ProcessColumn::Pid) => div()
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
                 .child(process.identity.pid.to_string())
                 .into_any_element(),
-            COL_NAME => div()
+            Some(ProcessColumn::Name) => div()
                 .pl(px((process.tree_depth as f32) * 16.))
                 .text_sm()
                 .truncate()
@@ -226,20 +375,37 @@ impl TableDelegate for ProcessTableDelegate {
                     process.name
                 })
                 .into_any_element(),
-            COL_CPU => div()
+            Some(ProcessColumn::User) => div()
+                .text_xs()
+                .truncate()
+                .child(process.user)
+                .into_any_element(),
+            Some(ProcessColumn::Cpu) => div()
                 .text_sm()
                 .child(format!("{:.1}%", process.cpu_percent))
                 .into_any_element(),
-            COL_MEMORY => div()
+            Some(ProcessColumn::Memory) => div()
                 .text_sm()
                 .child(format!("{:.1}", memory_megabytes(process.memory_bytes)))
                 .into_any_element(),
-            COL_STATUS => div()
+            Some(ProcessColumn::DiskRead) => div()
+                .text_xs()
+                .child(format_rate(process.disk_read_bytes_per_second))
+                .into_any_element(),
+            Some(ProcessColumn::DiskWrite) => div()
+                .text_xs()
+                .child(format_rate(process.disk_write_bytes_per_second))
+                .into_any_element(),
+            Some(ProcessColumn::Uptime) => div()
+                .text_xs()
+                .child(format_uptime(process.run_time_seconds))
+                .into_any_element(),
+            Some(ProcessColumn::Status) => div()
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
                 .child(process.status)
                 .into_any_element(),
-            COL_ACTION => {
+            Some(ProcessColumn::Action) => {
                 let identity = process.identity;
                 let own_process = identity.pid == self.processes.own_pid();
                 let force = self.processes.force_available(identity, Instant::now());
@@ -271,7 +437,111 @@ impl TableDelegate for ProcessTableDelegate {
                     })
                     .into_any_element()
             }
-            _ => div().into_any_element(),
+            None => div().into_any_element(),
+        }
+    }
+}
+
+fn normalize_columns(columns: Vec<ProcessColumn>) -> Vec<ProcessColumn> {
+    use ProcessColumn as C;
+    const ORDER: [C; 10] = [
+        C::Pid,
+        C::Name,
+        C::User,
+        C::Cpu,
+        C::Memory,
+        C::DiskRead,
+        C::DiskWrite,
+        C::Uptime,
+        C::Status,
+        C::Action,
+    ];
+    ORDER
+        .into_iter()
+        .filter(|column| matches!(column, C::Name | C::Action) || columns.contains(column))
+        .collect()
+}
+
+fn build_column(column: ProcessColumn) -> Column {
+    match column {
+        ProcessColumn::Pid => Column::new(column.id(), column.label())
+            .width(76.)
+            .sortable()
+            .text_right(),
+        ProcessColumn::Name => Column::new(column.id(), column.label())
+            .width(300.)
+            .sortable(),
+        ProcessColumn::User => Column::new(column.id(), column.label())
+            .width(132.)
+            .sortable(),
+        ProcessColumn::Cpu => Column::new(column.id(), column.label())
+            .width(114.)
+            .sortable()
+            .text_right()
+            .sort(ColumnSort::Descending),
+        ProcessColumn::Memory => Column::new(column.id(), column.label())
+            .width(112.)
+            .sortable()
+            .text_right(),
+        ProcessColumn::DiskRead | ProcessColumn::DiskWrite => {
+            Column::new(column.id(), column.label())
+                .width(116.)
+                .sortable()
+                .text_right()
+        }
+        ProcessColumn::Uptime => Column::new(column.id(), column.label())
+            .width(100.)
+            .sortable()
+            .text_right(),
+        ProcessColumn::Status => Column::new(column.id(), column.label())
+            .width(126.)
+            .sortable(),
+        ProcessColumn::Action => Column::new(column.id(), column.label())
+            .width(112.)
+            .text_right()
+            .resizable(false)
+            .movable(false),
+    }
+}
+
+fn format_uptime(seconds: u64) -> String {
+    let days = seconds / 86_400;
+    let hours = (seconds % 86_400) / 3_600;
+    let minutes = (seconds % 3_600) / 60;
+    if days > 0 {
+        format!("{days}d {hours}h")
+    } else if hours > 0 {
+        format!("{hours}h {minutes}m")
+    } else {
+        format!("{minutes}m")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persisted_column_ids_are_sanitized_and_ordered() {
+        let delegate =
+            ProcessTableDelegate::with_column_ids(&["disk_write", "unknown", "cpu", "cpu"]);
+        assert_eq!(
+            delegate.active_columns(),
+            &[
+                ProcessColumn::Name,
+                ProcessColumn::Cpu,
+                ProcessColumn::DiskWrite,
+                ProcessColumn::Action,
+            ]
+        );
+    }
+
+    #[test]
+    fn built_in_layouts_keep_required_columns() {
+        for layout in ProcessTableLayout::ALL {
+            let columns = layout.columns();
+            assert!(columns.contains(&ProcessColumn::Name));
+            assert!(columns.contains(&ProcessColumn::Action));
         }
     }
 }

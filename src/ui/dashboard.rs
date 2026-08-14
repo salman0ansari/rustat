@@ -14,6 +14,7 @@ use gpui_component::{
     ActiveTheme as _, Icon, IconName, Root, Sizable as _, StyledExt as _, TitleBar, WindowExt as _,
     button::{Button, ButtonVariants as _},
     chart::AreaChart,
+    checkbox::Checkbox,
     h_flex,
     input::{Input, InputEvent, InputState},
     progress::Progress,
@@ -24,17 +25,18 @@ use gpui_component::{
 use smol::Timer;
 
 use crate::{
-    FocusSearch, OpenAlerts, ToggleHistory, ToggleRecording,
+    ConfigureProcessTable, FocusSearch, OpenAlerts, ToggleHistory, ToggleRecording,
     recording::{
         AlertEvaluator, AlertEvent, AlertEventKind, AlertMetric, AlertSeverity, AlertThresholds,
         MetricThreshold, RecordedSample, RecorderState, SessionRecorder,
     },
+    settings::SettingsStore,
     state::{
         HistorySample, MetricSnapshot, PollUpdate, ProcessHistorySample, ProcessIdentity,
         ProcessSnapshot, ProcessViewMode, SystemCollector, SystemStats, format_decimal_bytes,
         format_rate,
     },
-    ui::processes::ProcessTableDelegate,
+    ui::processes::{ProcessColumn, ProcessTableDelegate, ProcessTableLayout},
 };
 
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -69,6 +71,7 @@ pub struct Dashboard {
     unread_alerts: usize,
     recorder: SessionRecorder,
     recording_feedback: Option<String>,
+    settings: SettingsStore,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -76,13 +79,24 @@ impl Dashboard {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window);
+        let settings = SettingsStore::load_default();
+        let saved_columns = settings
+            .get_list("process.columns")
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filter processes by name…"));
         let process_table = cx.new(|cx| {
-            TableState::new(ProcessTableDelegate::new(), window, cx)
-                .col_selectable(false)
-                .row_selectable(true)
-                .col_movable(false)
+            let saved_ids = saved_columns.iter().map(String::as_str).collect::<Vec<_>>();
+            TableState::new(
+                ProcessTableDelegate::with_column_ids(&saved_ids),
+                window,
+                cx,
+            )
+            .col_selectable(false)
+            .row_selectable(true)
+            .col_movable(false)
         });
 
         let table_for_search = process_table.clone();
@@ -144,6 +158,7 @@ impl Dashboard {
             unread_alerts: 0,
             recorder: SessionRecorder::new(RECORDING_CAPACITY),
             recording_feedback: None,
+            settings,
             _subscriptions: subscriptions,
         }
     }
@@ -222,6 +237,128 @@ impl Dashboard {
             table.delegate_mut().processes_mut().set_history_range(next);
             table.refresh(cx);
             cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn persist_process_columns(&mut self, cx: &mut Context<Self>) {
+        let ids = self
+            .process_table
+            .read(cx)
+            .delegate()
+            .active_columns()
+            .iter()
+            .map(|column| column.id())
+            .collect::<Vec<_>>();
+        self.settings
+            .set_list("process.columns", ids.iter().copied());
+        if let Err(error) = self.settings.save() {
+            self.process_table.update(cx, |table, cx| {
+                table
+                    .delegate_mut()
+                    .processes_mut()
+                    .mark_error(format!("Could not save the table layout: {error}"));
+                cx.notify();
+            });
+        }
+    }
+
+    fn set_process_layout(&mut self, layout: ProcessTableLayout, cx: &mut Context<Self>) {
+        self.process_table.update(cx, |table, cx| {
+            table.delegate_mut().set_layout(layout);
+            table.refresh(cx);
+            cx.notify();
+        });
+        self.persist_process_columns(cx);
+        cx.notify();
+    }
+
+    fn toggle_process_column(
+        &mut self,
+        column: ProcessColumn,
+        visible: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.process_table.update(cx, |table, cx| {
+            table.delegate_mut().toggle_column(column, visible);
+            table.refresh(cx);
+            cx.notify();
+        });
+        self.persist_process_columns(cx);
+        cx.notify();
+    }
+
+    fn open_process_columns_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dashboard = cx.entity().clone();
+        let process_table = self.process_table.clone();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let (active, matching_layout) = {
+                let table = process_table.read(cx);
+                let delegate = table.delegate();
+                (
+                    delegate.active_columns().to_vec(),
+                    delegate.matching_layout(),
+                )
+            };
+            dialog.title("Process table layout").width(px(520.)).child(
+                v_flex()
+                    .gap_5()
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .child(div().font_semibold().child("Saved layouts"))
+                            .child(h_flex().gap_2().children(
+                                ProcessTableLayout::ALL.into_iter().enumerate().map(
+                                    |(index, layout)| {
+                                        let dashboard = dashboard.clone();
+                                        Button::new(("process-layout", index))
+                                            .label(layout.label())
+                                            .small()
+                                            .outline()
+                                            .when(matching_layout == Some(layout), |button| {
+                                                button.primary()
+                                            })
+                                            .on_click(move |_, _, cx| {
+                                                dashboard.update(cx, |dashboard, cx| {
+                                                    dashboard.set_process_layout(layout, cx);
+                                                });
+                                            })
+                                    },
+                                ),
+                            ))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("The selected layout is restored on the next launch."),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .child(div().font_semibold().child("Visible columns"))
+                            .children(ProcessColumn::OPTIONAL.into_iter().enumerate().map(
+                                |(index, column)| {
+                                    let dashboard = dashboard.clone();
+                                    Checkbox::new(("process-column", index))
+                                        .label(column.label())
+                                        .checked(active.contains(&column))
+                                        .on_click(move |checked: &bool, _, cx| {
+                                            dashboard.update(cx, |dashboard, cx| {
+                                                dashboard
+                                                    .toggle_process_column(column, *checked, cx);
+                                            });
+                                        })
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Name and Action are always shown for safety."),
+                            ),
+                    ),
+            )
         });
         cx.notify();
     }
@@ -488,6 +625,15 @@ impl Dashboard {
 
     fn on_open_alerts(&mut self, _: &OpenAlerts, window: &mut Window, cx: &mut Context<Self>) {
         self.open_alerts_dialog(window, cx);
+    }
+
+    fn on_configure_process_table(
+        &mut self,
+        _: &ConfigureProcessTable,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_process_columns_dialog(window, cx);
     }
 
     fn card_shell(&self, title: &'static str, icon: IconName, cx: &App) -> Div {
@@ -1299,7 +1445,7 @@ impl Dashboard {
     }
 
     fn render_processes(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (total, visible, feedback, view_mode, inspector) = {
+        let (total, visible, feedback, view_mode, layout_label, inspector) = {
             let table = self.process_table.read(cx);
             let processes = table.delegate().processes();
             (
@@ -1307,6 +1453,11 @@ impl Dashboard {
                 processes.visible().len(),
                 processes.feedback().cloned(),
                 processes.view_mode(),
+                table
+                    .delegate()
+                    .matching_layout()
+                    .map(ProcessTableLayout::label)
+                    .unwrap_or("Custom"),
                 self.selected_process.and_then(|identity| {
                     processes.process(identity).cloned().map(|process| {
                         let history = processes
@@ -1407,6 +1558,17 @@ impl Dashboard {
                                                 });
                                             }),
                                     ),
+                            )
+                            .child(
+                                Button::new("process-columns")
+                                    .icon(IconName::Settings)
+                                    .label(layout_label)
+                                    .small()
+                                    .ghost()
+                                    .tooltip("Configure and save process table columns")
+                                    .on_click(cx.listener(|dashboard, _, window, cx| {
+                                        dashboard.open_process_columns_dialog(window, cx);
+                                    })),
                             )
                             .child(
                                 Input::new(&self.search_input)
@@ -1618,6 +1780,7 @@ impl Render for Dashboard {
             .on_action(cx.listener(Self::on_toggle_recording))
             .on_action(cx.listener(Self::on_focus_search))
             .on_action(cx.listener(Self::on_open_alerts))
+            .on_action(cx.listener(Self::on_configure_process_table))
             .overflow_hidden()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)

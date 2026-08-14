@@ -3,6 +3,7 @@
 mod hardware;
 mod psi;
 mod recording;
+mod settings;
 mod state;
 mod ui;
 
@@ -24,7 +25,8 @@ actions!(
         ToggleHistory,
         ToggleRecording,
         FocusSearch,
-        OpenAlerts
+        OpenAlerts,
+        ConfigureProcessTable
     ]
 );
 
@@ -58,6 +60,7 @@ fn main() {
             KeyBinding::new("ctrl-r", ToggleRecording, None),
             KeyBinding::new("ctrl-f", FocusSearch, None),
             KeyBinding::new("ctrl-shift-a", OpenAlerts, None),
+            KeyBinding::new("ctrl-,", ConfigureProcessTable, None),
         ]);
         cx.on_action(|_: &Quit, cx: &mut App| cx.quit());
 

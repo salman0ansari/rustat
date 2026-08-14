@@ -432,9 +432,13 @@ impl SystemCollector {
 pub enum SortColumn {
     Pid,
     Name,
+    User,
     #[default]
     Cpu,
     Memory,
+    DiskRead,
+    DiskWrite,
+    Uptime,
     Status,
 }
 
@@ -692,8 +696,16 @@ fn compare_processes(
     let primary = match column {
         SortColumn::Pid => left.identity.pid.cmp(&right.identity.pid),
         SortColumn::Name => left.name.to_lowercase().cmp(&right.name.to_lowercase()),
+        SortColumn::User => left.user.to_lowercase().cmp(&right.user.to_lowercase()),
         SortColumn::Cpu => left.cpu_percent.total_cmp(&right.cpu_percent),
         SortColumn::Memory => left.memory_bytes.cmp(&right.memory_bytes),
+        SortColumn::DiskRead => left
+            .disk_read_bytes_per_second
+            .total_cmp(&right.disk_read_bytes_per_second),
+        SortColumn::DiskWrite => left
+            .disk_write_bytes_per_second
+            .total_cmp(&right.disk_write_bytes_per_second),
+        SortColumn::Uptime => left.run_time_seconds.cmp(&right.run_time_seconds),
         SortColumn::Status => left.status.cmp(&right.status),
     };
     let primary = match direction {
@@ -1154,19 +1166,34 @@ mod tests {
 
     #[test]
     fn every_column_sorts_in_both_directions_with_pid_tie_breaking() {
-        let rows = vec![
+        let mut rows = vec![
             process(3, "beta", 200.0, 20, "Sleeping"),
             process(1, "alpha", 10.0, 30, "Running"),
             process(2, "alpha", 10.0, 10, "Running"),
         ];
+        for row in &mut rows {
+            row.user = match row.identity.pid {
+                1 => "alpha",
+                2 => "middle",
+                _ => "zeta",
+            }
+            .to_owned();
+            row.disk_read_bytes_per_second = f64::from(row.identity.pid);
+            row.disk_write_bytes_per_second = f64::from(4 - row.identity.pid);
+            row.run_time_seconds = u64::from(row.identity.pid) * 10;
+        }
         let mut list = ProcessList::new(999);
         list.replace(rows, Instant::now());
 
         let expectations = [
             (SortColumn::Pid, vec![1, 2, 3], vec![3, 2, 1]),
             (SortColumn::Name, vec![1, 2, 3], vec![3, 1, 2]),
+            (SortColumn::User, vec![1, 2, 3], vec![3, 2, 1]),
             (SortColumn::Cpu, vec![1, 2, 3], vec![3, 1, 2]),
             (SortColumn::Memory, vec![2, 3, 1], vec![1, 3, 2]),
+            (SortColumn::DiskRead, vec![1, 2, 3], vec![3, 2, 1]),
+            (SortColumn::DiskWrite, vec![3, 2, 1], vec![1, 2, 3]),
+            (SortColumn::Uptime, vec![1, 2, 3], vec![3, 2, 1]),
             (SortColumn::Status, vec![1, 2, 3], vec![3, 1, 2]),
         ];
         for (column, ascending, descending) in expectations {
