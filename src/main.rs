@@ -1,6 +1,63 @@
+#![cfg_attr(not(target_os = "linux"), allow(unused))]
+
 mod state;
+mod ui;
+
+#[cfg(not(target_os = "linux"))]
+compile_error!("Rustat v1 supports Linux only.");
+
+use gpui::{
+    App, AppContext as _, Application, Hsla, KeyBinding, WindowBounds, WindowOptions, actions, px,
+    rgb, size,
+};
+use gpui_component::{Root, Theme, ThemeMode, TitleBar};
+
+use ui::dashboard::Dashboard;
+
+actions!(rustat, [Quit]);
 
 fn main() {
-    let _collector = state::SystemCollector::new();
-    println!("Rustat collector initialized");
+    let app = Application::new().with_assets(gpui_component_assets::Assets);
+
+    app.run(move |cx| {
+        gpui_component::init(cx);
+        Theme::change(ThemeMode::Dark, None, cx);
+        let accent: Hsla = rgb(0xc96b35).into();
+        let theme = Theme::global_mut(cx);
+        theme.background = rgb(0x11100f).into();
+        theme.secondary = rgb(0x191715).into();
+        theme.muted = rgb(0x292521).into();
+        theme.border = rgb(0x39332e).into();
+        theme.input = rgb(0x201d1a).into();
+        theme.table = rgb(0x191715).into();
+        theme.table_even = rgb(0x1d1a18).into();
+        theme.table_head = rgb(0x24201d).into();
+        theme.title_bar = rgb(0x11100f).into();
+        theme.accent = accent;
+        theme.primary = accent;
+        theme.progress_bar = accent;
+        theme.ring = accent;
+        theme.selection = accent.opacity(0.25);
+
+        cx.bind_keys([KeyBinding::new("alt-f4", Quit, None)]);
+        cx.on_action(|_: &Quit, cx: &mut App| cx.quit());
+
+        let window_options = WindowOptions {
+            window_bounds: Some(WindowBounds::centered(size(px(1280.), px(800.)), cx)),
+            window_min_size: Some(size(px(900.), px(650.))),
+            titlebar: Some(TitleBar::title_bar_options()),
+            app_id: Some("rustat".to_owned()),
+            ..Default::default()
+        };
+
+        cx.spawn(async move |cx| {
+            cx.open_window(window_options, |window, cx| {
+                window.set_window_title("Rustat");
+                let dashboard = cx.new(|cx| Dashboard::new(window, cx));
+                cx.new(|cx| Root::new(dashboard, window, cx))
+            })?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .detach();
+    });
 }

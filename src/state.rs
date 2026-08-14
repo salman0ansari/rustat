@@ -119,7 +119,7 @@ impl SystemCollector {
         self.networks.refresh(true);
 
         self.sequence += 1;
-        let processes = if self.sequence == 1 || self.sequence.is_multiple_of(2) {
+        let processes = if self.sequence % 2 == 1 {
             self.system.refresh_processes_specifics(
                 ProcessesToUpdate::All,
                 true,
