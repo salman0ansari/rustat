@@ -61,6 +61,53 @@ cargo build --release --locked
 
 The deployable executable is then available at `target/release/rustat`.
 
+Process CPU uses Linux `top` semantics: 100% is one fully occupied logical
+core. A multithreaded process can therefore exceed 100% (for example, 211%
+means roughly 2.11 cores). The overall CPU card remains normalized to 0–100%.
+
+## Download and run a GitHub release
+
+Set the release version you want, download its archive and checksum, verify it,
+then extract and run Rustat:
+
+```bash
+version=v0.1.0
+base_url="https://github.com/salman0ansari/rustat/releases/download/${version}"
+archive="rustat-${version}-x86_64-unknown-linux-gnu.tar.gz"
+
+curl -LO "${base_url}/${archive}"
+curl -LO "${base_url}/${archive}.sha256"
+sha256sum -c "${archive}.sha256"
+tar -xzf "${archive}"
+./rustat
+```
+
+The same Linux runtime prerequisites described above still apply.
+
+## Publish a future release
+
+The `.github/workflows/release.yml` workflow runs **only** when a tag beginning
+with `v` is pushed. It accepts semantic versions such as `v0.1.0` and
+`v0.2.0-beta.1`. Ordinary pushes to `main` do not run the release workflow.
+
+After committing your release changes, publish them and create an annotated
+tag:
+
+```bash
+git switch main
+git pull --ff-only
+git push origin main
+
+git tag -a v0.1.0 -m "Rustat v0.1.0"
+git push origin v0.1.0
+```
+
+Replace `v0.1.0` with the new version each time. Pushing the tag makes GitHub
+Actions verify the code, build the stripped Linux release, create a `.tar.gz`
+and SHA-256 checksum, and publish both under the repository’s **Releases**
+section. The release description lists every commit between the previous tag
+and the new tag, with links to each commit and a full comparison link.
+
 ## Architecture
 
 - `src/main.rs` configures GPUI, the application window, key bindings, and the

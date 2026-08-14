@@ -1,0 +1,120 @@
+name: Release Linux binary
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build and publish ${{ github.ref_name }}
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Check out tag and full history
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Validate release tag
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Release tags must look like v1.2.3 or v1.2.3-beta.1" >&2
+            exit 1
+          fi
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            build-essential \
+            clang \
+            cmake \
+            libfontconfig-dev \
+            libvulkan1 \
+            libwayland-dev \
+            libx11-xcb-dev \
+            libxcb1-dev \
+            libxkbcommon-x11-dev \
+            pkg-config
+
+      - name: Install Rust tooling
+        run: |
+          rustup show
+          rustup component add clippy rustfmt
+
+      - name: Verify source
+        run: |
+          cargo fmt --check
+          cargo test --locked
+          cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Build stripped release binary
+        run: cargo build --release --locked
+
+      - name: Package binary and checksum
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          package="rustat-${RELEASE_TAG}-x86_64-unknown-linux-gnu.tar.gz"
+          mkdir -p dist/package
+          install -m 755 target/release/rustat dist/package/rustat
+          tar -C dist/package -czf "dist/${package}" rustat
+          (cd dist && sha256sum "${package}" > "${package}.sha256")
+
+      - name: Generate commit-based release notes
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          REPOSITORY_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          previous_tag="$(git describe --tags --abbrev=0 "${RELEASE_TAG}^" 2>/dev/null || true)"
+          if [[ -n "$previous_tag" ]]; then
+            commit_range="${previous_tag}..${RELEASE_TAG}"
+            comparison="[Full changelog](${REPOSITORY_URL}/compare/${previous_tag}...${RELEASE_TAG})"
+            heading="Commits since ${previous_tag}"
+          else
+            commit_range="${RELEASE_TAG}"
+            comparison="First published release."
+            heading="Commits included in this release"
+          fi
+
+          {
+            echo "Linux x86_64 build of Rustat."
+            echo
+            echo "## ${heading}"
+            git log "$commit_range" \
+              --pretty=format:'- [`%h`]('"${REPOSITORY_URL}"'/commit/%H) %s — %an'
+            echo
+            echo
+            echo "$comparison"
+            echo
+            echo "## Verify the download"
+            echo
+            echo '```bash'
+            echo "sha256sum -c rustat-${RELEASE_TAG}-x86_64-unknown-linux-gnu.tar.gz.sha256"
+            echo '```'
+          } > release-notes.md
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          package="rustat-${RELEASE_TAG}-x86_64-unknown-linux-gnu.tar.gz"
+          gh release create "$RELEASE_TAG" \
+            "dist/${package}#Rustat for Linux x86_64" \
+            "dist/${package}.sha256#SHA-256 checksum" \
+            --fail-on-no-commits \
+            --latest \
+            --notes-file release-notes.md \
+            --title "Rustat ${RELEASE_TAG}" \
+            --verify-tag
