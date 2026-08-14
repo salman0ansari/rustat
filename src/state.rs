@@ -402,15 +402,30 @@ pub fn signal_process(
         true,
         ProcessRefreshKind::nothing().without_tasks(),
     );
-    let process = system
-        .process(pid)
-        .ok_or(ProcessSignalError::Missing(identity.pid))?;
-    if process.start_time() != identity.start_time {
+    let process = system.process(pid);
+    validate_signal_target(identity, process.map(|process| process.start_time()))?;
+    let process = process.ok_or(ProcessSignalError::Missing(identity.pid))?;
+    interpret_signal_result(identity.pid, process.kill_with(signal))
+}
+
+fn validate_signal_target(
+    identity: ProcessIdentity,
+    actual_start_time: Option<u64>,
+) -> Result<(), ProcessSignalError> {
+    let actual_start_time = actual_start_time.ok_or(ProcessSignalError::Missing(identity.pid))?;
+    if actual_start_time != identity.start_time {
         return Err(ProcessSignalError::ReusedPid(identity.pid));
     }
-    match process.kill_with(signal) {
+    Ok(())
+}
+
+fn interpret_signal_result(
+    pid: u32,
+    result: Option<bool>,
+) -> Result<SignalOutcome, ProcessSignalError> {
+    match result {
         None => Err(ProcessSignalError::Unsupported),
-        Some(false) => Err(ProcessSignalError::PermissionOrExited(identity.pid)),
+        Some(false) => Err(ProcessSignalError::PermissionOrExited(pid)),
         Some(true) => Ok(SignalOutcome::Sent),
     }
 }
@@ -513,6 +528,22 @@ mod tests {
     }
 
     #[test]
+    fn history_starts_empty_and_accepts_its_first_sample() {
+        let mut stats = SystemStats::default();
+        assert!(stats.history().is_empty());
+
+        stats.apply(MetricSnapshot {
+            sequence: 1,
+            cpu_percent: 27.5,
+            ..MetricSnapshot::default()
+        });
+
+        assert_eq!(stats.history().len(), 1);
+        assert_eq!(stats.history().front().unwrap().sequence, 1);
+        assert_eq!(stats.latest().cpu_percent, 27.5);
+    }
+
+    #[test]
     fn percentages_and_rates_handle_empty_or_invalid_inputs() {
         assert_eq!(percent(50, 0), 0.0);
         assert_eq!(percent(75, 100), 75.0);
@@ -554,7 +585,7 @@ mod tests {
     }
 
     #[test]
-    fn every_column_sorts_with_pid_tie_breaking() {
+    fn every_column_sorts_in_both_directions_with_pid_tie_breaking() {
         let rows = vec![
             process(3, "beta", 200.0, 20, "Sleeping"),
             process(1, "alpha", 10.0, 30, "Running"),
@@ -563,23 +594,32 @@ mod tests {
         let mut list = ProcessList::new(999);
         list.replace(rows, Instant::now());
 
-        for column in [
-            SortColumn::Pid,
-            SortColumn::Name,
-            SortColumn::Cpu,
-            SortColumn::Memory,
-            SortColumn::Status,
-        ] {
+        let expectations = [
+            (SortColumn::Pid, vec![1, 2, 3], vec![3, 2, 1]),
+            (SortColumn::Name, vec![1, 2, 3], vec![3, 1, 2]),
+            (SortColumn::Cpu, vec![1, 2, 3], vec![3, 1, 2]),
+            (SortColumn::Memory, vec![2, 3, 1], vec![1, 3, 2]),
+            (SortColumn::Status, vec![1, 2, 3], vec![3, 1, 2]),
+        ];
+        for (column, ascending, descending) in expectations {
             list.set_sort(column, SortDirection::Ascending);
-            assert_eq!(list.visible().len(), 3);
+            assert_eq!(
+                list.visible()
+                    .iter()
+                    .map(|process| process.identity.pid)
+                    .collect::<Vec<_>>(),
+                ascending
+            );
             list.set_sort(column, SortDirection::Descending);
-            assert_eq!(list.visible().len(), 3);
+            assert_eq!(
+                list.visible()
+                    .iter()
+                    .map(|process| process.identity.pid)
+                    .collect::<Vec<_>>(),
+                descending
+            );
         }
-
-        list.set_sort(SortColumn::Cpu, SortDirection::Ascending);
-        assert_eq!(list.visible()[0].identity.pid, 1);
-        assert_eq!(list.visible()[1].identity.pid, 2);
-        assert_eq!(list.visible()[2].cpu_percent, 200.0);
+        assert_eq!(list.source[0].cpu_percent, 200.0);
     }
 
     #[test]
@@ -604,6 +644,50 @@ mod tests {
         assert_eq!(format_decimal_bytes(1_500.0), "1.5 kB");
         assert_eq!(format_rate(2_000_000.0), "2.0 MB/s");
         assert_eq!(memory_megabytes(25_000_000), 25.0);
+    }
+
+    #[test]
+    fn process_statuses_have_readable_labels() {
+        assert_eq!(format_process_status(ProcessStatus::Run), "Running");
+        assert_eq!(format_process_status(ProcessStatus::Sleep), "Sleeping");
+        assert_eq!(
+            format_process_status(ProcessStatus::UninterruptibleDiskSleep),
+            "Disk sleep"
+        );
+        assert_eq!(format_process_status(ProcessStatus::Unknown(99)), "Unknown");
+    }
+
+    #[test]
+    fn signal_target_validation_catches_exit_and_pid_reuse() {
+        let identity = ProcessIdentity {
+            pid: 12,
+            start_time: 500,
+        };
+        assert_eq!(
+            validate_signal_target(identity, None),
+            Err(ProcessSignalError::Missing(12))
+        );
+        assert_eq!(
+            validate_signal_target(identity, Some(501)),
+            Err(ProcessSignalError::ReusedPid(12))
+        );
+        assert_eq!(validate_signal_target(identity, Some(500)), Ok(()));
+    }
+
+    #[test]
+    fn signal_results_distinguish_success_unsupported_and_failure() {
+        assert_eq!(
+            interpret_signal_result(12, Some(true)),
+            Ok(SignalOutcome::Sent)
+        );
+        assert_eq!(
+            interpret_signal_result(12, None),
+            Err(ProcessSignalError::Unsupported)
+        );
+        assert_eq!(
+            interpret_signal_result(12, Some(false)),
+            Err(ProcessSignalError::PermissionOrExited(12))
+        );
     }
 
     #[test]

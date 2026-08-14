@@ -62,7 +62,7 @@ impl Dashboard {
             move |_, _, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     let query = input_for_search.read(cx).value().to_string();
-                    let _ = table_for_search.update(cx, |table, cx| {
+                    table_for_search.update(cx, |table, cx| {
                         table.delegate_mut().processes_mut().set_query(query);
                         table.refresh(cx);
                         cx.notify();
@@ -107,7 +107,7 @@ impl Dashboard {
     fn apply_update(&mut self, update: PollUpdate, cx: &mut Context<Self>) {
         self.stats.apply(update.metrics);
         if let Some(processes) = update.processes {
-            let _ = self.process_table.update(cx, |table, cx| {
+            self.process_table.update(cx, |table, cx| {
                 table
                     .delegate_mut()
                     .processes_mut()
@@ -418,7 +418,7 @@ impl Dashboard {
                                 .ghost()
                                 .small()
                                 .on_click(move |_, _, cx| {
-                                    let _ = table_for_dismiss.update(cx, |table, cx| {
+                                    table_for_dismiss.update(cx, |table, cx| {
                                         table.delegate_mut().processes_mut().clear_feedback();
                                         cx.notify();
                                     });
