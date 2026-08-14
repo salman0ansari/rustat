@@ -132,6 +132,7 @@ impl Dashboard {
             .child(
                 h_flex()
                     .h_10()
+                    .flex_none()
                     .px_3()
                     .gap_2()
                     .border_b_1()
@@ -161,6 +162,7 @@ impl Dashboard {
             v_flex()
                 .flex_1()
                 .p_3()
+                .justify_center()
                 .gap_2()
                 .child(
                     h_flex()
@@ -181,14 +183,16 @@ impl Dashboard {
                                 .child(format!("{} logical cores", current.per_core_percent.len())),
                         ),
                 )
-                .child(div().h(px(92.)).w_full().child(chart))
+                .child(div().h(px(72.)).w_full().flex_none().child(chart))
                 .child(
-                    v_flex().w_full().gap_y_1().overflow_y_scrollbar().children(
-                        current
-                            .per_core_percent
-                            .chunks(6)
-                            .enumerate()
-                            .map(|(row_index, row)| {
+                    v_flex()
+                        .w_full()
+                        .max_h(px(52.))
+                        .flex_none()
+                        .gap_y_1()
+                        .overflow_y_scrollbar()
+                        .children(current.per_core_percent.chunks(6).enumerate().map(
+                            |(row_index, row)| {
                                 h_flex()
                                     .w_full()
                                     .gap_2()
@@ -223,8 +227,8 @@ impl Dashboard {
                                                 )
                                         },
                                     ))
-                            }),
-                    ),
+                            },
+                        )),
                 ),
         )
     }
@@ -290,7 +294,8 @@ impl Dashboard {
             v_flex()
                 .flex_1()
                 .p_3()
-                .gap_3()
+                .justify_center()
+                .gap_2()
                 .child(
                     h_flex()
                         .gap_5()
@@ -327,12 +332,12 @@ impl Dashboard {
                                 ),
                         ),
                 )
-                .child(div().h(px(136.)).w_full().child(chart))
+                .child(div().h(px(108.)).w_full().flex_none().child(chart))
                 .child(
                     div()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
-                        .child("Active non-loopback interfaces · rolling 60 seconds"),
+                        .child("Non-loopback interfaces · rolling 60s"),
                 ),
         )
     }
