@@ -683,7 +683,7 @@ impl Dashboard {
                     delegate.matching_layout(),
                 )
             };
-            dialog.title("Process table layout").width(px(520.)).child(
+            dialog.title("Rustat settings").width(px(520.)).child(
                 v_flex()
                     .gap_5()
                     .child(
@@ -1048,11 +1048,17 @@ impl Dashboard {
         self.open_process_columns_dialog(window, cx);
     }
 
-    fn card_shell(&self, title: &'static str, icon: IconName, cx: &App) -> Div {
+    fn card_shell(
+        &self,
+        title: &'static str,
+        icon: IconName,
+        width: gpui::Pixels,
+        cx: &App,
+    ) -> Div {
         v_flex()
             .h(px(CARD_HEIGHT))
-            .min_w(px(260.))
-            .flex_1()
+            .w(width)
+            .flex_none()
             .overflow_hidden()
             .rounded_lg()
             .border_1()
@@ -1073,7 +1079,7 @@ impl Dashboard {
             )
     }
 
-    fn render_cpu_card(&self, cx: &App) -> impl IntoElement {
+    fn render_cpu_card(&self, width: gpui::Pixels, cx: &App) -> impl IntoElement {
         let current = self.stats.latest();
         let history: Vec<HistorySample> = self.stats.history().iter().cloned().collect();
         let chart = AreaChart::new(history)
@@ -1087,7 +1093,7 @@ impl Dashboard {
             ))
             .tick_margin(15);
 
-        self.card_shell("CPU", IconName::ChartPie, cx).child(
+        self.card_shell("CPU", IconName::ChartPie, width, cx).child(
             v_flex()
                 .flex_1()
                 .p_3()
@@ -1162,7 +1168,7 @@ impl Dashboard {
         )
     }
 
-    fn render_memory_card(&self, cx: &App) -> impl IntoElement {
+    fn render_memory_card(&self, width: gpui::Pixels, cx: &App) -> impl IntoElement {
         let current = self.stats.latest();
         let used = format_decimal_bytes(current.memory_used as f64);
         let total = format_decimal_bytes(current.memory_total as f64);
@@ -1171,7 +1177,7 @@ impl Dashboard {
         let swap_total = format_decimal_bytes(current.swap_total as f64);
         let swap_percent = current.swap_percent();
 
-        self.card_shell("Memory", IconName::Frame, cx).child(
+        self.card_shell("Memory", IconName::Frame, width, cx).child(
             v_flex()
                 .flex_1()
                 .p_3()
@@ -1227,7 +1233,7 @@ impl Dashboard {
         )
     }
 
-    fn render_network_card(&self, cx: &App) -> impl IntoElement {
+    fn render_network_card(&self, width: gpui::Pixels, cx: &App) -> impl IntoElement {
         let current = self.stats.latest();
         let history: Vec<HistorySample> = self.stats.history().iter().cloned().collect();
         let chart = AreaChart::new(history)
@@ -1242,59 +1248,63 @@ impl Dashboard {
             .natural()
             .tick_margin(15);
 
-        self.card_shell("Network", IconName::Globe, cx).child(
-            v_flex()
-                .flex_1()
-                .p_3()
-                .justify_center()
-                .gap_2()
-                .child(
-                    h_flex()
-                        .gap_5()
-                        .child(
-                            v_flex()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child("DOWNLOAD"),
-                                )
-                                .child(
-                                    div()
-                                        .font_semibold()
-                                        .text_color(accent())
-                                        .child(format_rate(current.download_bytes_per_second)),
-                                ),
-                        )
-                        .child(
-                            v_flex()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child("UPLOAD"),
-                                )
-                                .child(
-                                    div()
-                                        .font_semibold()
-                                        .text_color(accent_light())
-                                        .child(format_rate(current.upload_bytes_per_second)),
-                                ),
-                        ),
-                )
-                .child(div().h(px(108.)).w_full().flex_none().child(chart))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("Non-loopback interfaces · rolling 60s"),
-                ),
-        )
+        self.card_shell("Network", IconName::Globe, width, cx)
+            .child(
+                v_flex()
+                    .flex_1()
+                    .p_3()
+                    .justify_center()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .gap_5()
+                            .child(
+                                v_flex()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("DOWNLOAD"),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_semibold()
+                                            .text_color(accent())
+                                            .child(format_rate(current.download_bytes_per_second)),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("UPLOAD"),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_semibold()
+                                            .text_color(accent_light())
+                                            .child(format_rate(current.upload_bytes_per_second)),
+                                    ),
+                            ),
+                    )
+                    .child(div().h(px(92.)).w_full().flex_none().child(chart))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!(
+                                "Non-loopback interfaces · rolling {}",
+                                self.stats.history_range().label()
+                            )),
+                    ),
+            )
     }
 
-    fn render_disk_overview(&self, cx: &App) -> impl IntoElement {
+    fn render_disk_overview(&self, width: gpui::Pixels, cx: &App) -> impl IntoElement {
         let current = self.stats.latest();
         let history: Vec<HistorySample> = self.stats.history().iter().cloned().collect();
         let chart = AreaChart::new(history)
@@ -1316,8 +1326,8 @@ impl Dashboard {
 
         v_flex()
             .h(px(SYSTEM_ROW_HEIGHT))
-            .min_w(px(0.))
-            .flex_1()
+            .w(width)
+            .flex_none()
             .overflow_hidden()
             .rounded_lg()
             .border_1()
@@ -1398,7 +1408,7 @@ impl Dashboard {
             )
     }
 
-    fn render_hardware_overview(&self, cx: &App) -> impl IntoElement {
+    fn render_hardware_overview(&self, width: gpui::Pixels, cx: &App) -> impl IntoElement {
         let current = self.stats.latest();
         let hottest = current.temperatures.iter().max_by(|left, right| {
             left.celsius
@@ -1409,8 +1419,8 @@ impl Dashboard {
 
         v_flex()
             .h(px(SYSTEM_ROW_HEIGHT))
-            .min_w(px(0.))
-            .flex_1()
+            .w(width)
+            .flex_none()
             .overflow_hidden()
             .rounded_lg()
             .border_1()
@@ -1557,7 +1567,11 @@ impl Dashboard {
             )
     }
 
-    fn render_pressure_overview(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_pressure_overview(
+        &self,
+        width: gpui::Pixels,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let current = self.stats.latest();
         let report = self.bottleneck_report(cx);
         let pressure_available = current.pressure.cpu.available
@@ -1582,8 +1596,8 @@ impl Dashboard {
 
         v_flex()
             .h(px(SYSTEM_ROW_HEIGHT))
-            .min_w(px(0.))
-            .flex_1()
+            .w(width)
+            .flex_none()
             .overflow_hidden()
             .rounded_lg()
             .border_1()
@@ -1605,7 +1619,7 @@ impl Dashboard {
                     )
                     .child(
                         Button::new("open-bottleneck-radar")
-                            .label(format!("Radar · {}", report.kind.label()))
+                            .label(report.kind.label())
                             .xsmall()
                             .ghost()
                             .when(report.severity == BottleneckSeverity::Elevated, |button| {
@@ -1614,7 +1628,7 @@ impl Dashboard {
                             .when(report.severity == BottleneckSeverity::Severe, |button| {
                                 button.danger()
                             })
-                            .tooltip("Explain the most likely current resource bottleneck")
+                            .tooltip("Open Resource Bottleneck Radar")
                             .on_click(cx.listener(|dashboard, _, window, cx| {
                                 dashboard.open_bottleneck_radar(window, cx);
                             })),
@@ -1928,7 +1942,7 @@ impl Dashboard {
             .child(
                 Button::new("show-processes")
                     .label("Processes")
-                    .small()
+                    .xsmall()
                     .ghost()
                     .when(self.main_view == MainView::Processes, |button| {
                         button.primary()
@@ -1941,7 +1955,7 @@ impl Dashboard {
             .child(
                 Button::new("show-connections")
                     .label("Connections")
-                    .small()
+                    .xsmall()
                     .ghost()
                     .when(self.main_view == MainView::Connections, |button| {
                         button.primary()
@@ -2016,15 +2030,7 @@ impl Dashboard {
                                     } else {
                                         format!("{visible} of {total}")
                                     }),
-                            )
-                            .when(self.selected_process.is_none(), |header| {
-                                header.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child("Select a row to inspect"),
-                                )
-                            }),
+                            ),
                     )
                     .child(
                         h_flex()
@@ -2038,7 +2044,7 @@ impl Dashboard {
                                     .child(
                                         Button::new("flat-process-view")
                                             .label("Flat")
-                                            .small()
+                                            .xsmall()
                                             .ghost()
                                             .when(view_mode == ProcessViewMode::Flat, |button| {
                                                 button.primary()
@@ -2057,7 +2063,7 @@ impl Dashboard {
                                     .child(
                                         Button::new("tree-process-view")
                                             .label("Tree")
-                                            .small()
+                                            .xsmall()
                                             .ghost()
                                             .when(view_mode == ProcessViewMode::Tree, |button| {
                                                 button.primary()
@@ -2077,17 +2083,18 @@ impl Dashboard {
                             .child(
                                 Button::new("process-columns")
                                     .icon(IconName::Settings)
-                                    .label(layout_label)
-                                    .small()
+                                    .xsmall()
                                     .ghost()
-                                    .tooltip("Configure and save process table columns")
+                                    .tooltip(format!(
+                                        "{layout_label} layout · configure process columns and developer options"
+                                    ))
                                     .on_click(cx.listener(|dashboard, _, window, cx| {
                                         dashboard.open_process_columns_dialog(window, cx);
                                     })),
                             )
                             .child(
                                 Input::new(&self.search_input)
-                                    .w(px(300.))
+                                    .w(px(240.))
                                     .small()
                                     .cleanable(true)
                                     .prefix(Icon::new(IconName::Search)),
@@ -2364,6 +2371,9 @@ fn format_alert_event(event: &AlertEvent) -> String {
 
 impl Render for Dashboard {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Three equal cards must fit at the advertised 900 px minimum. Explicit
+        // pixel widths avoid chart intrinsic sizes expanding the flex row.
+        let dashboard_card_width = (window.viewport_size().width - px(64.)) / 3.;
         let frame_report = self.show_render_diagnostics.then(|| {
             window.request_animation_frame();
             self.frame_diagnostics.record(Instant::now())
@@ -2430,13 +2440,7 @@ impl Render for Dashboard {
                                             },
                                         ),
                                     )
-                                })
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child("Rust + stats"),
-                                ),
+                                }),
                         )
                         .child(
                             h_flex()
@@ -2444,7 +2448,7 @@ impl Render for Dashboard {
                                 .child(
                                     Button::new("cycle-history-range")
                                         .label(self.stats.history_range().label())
-                                        .small()
+                                        .xsmall()
                                         .ghost()
                                         .tooltip("Chart history range · click for 60s, 5m, or 30m")
                                         .on_click(cx.listener(|dashboard, _, _, cx| {
@@ -2454,7 +2458,7 @@ impl Render for Dashboard {
                                 .child(
                                     Button::new("toggle-compact-hud")
                                         .label("HUD")
-                                        .small()
+                                        .xsmall()
                                         .ghost()
                                         .tooltip("Toggle the compact always-on-top monitor")
                                         .on_click(cx.listener(|dashboard, _, _, cx| {
@@ -2468,7 +2472,7 @@ impl Render for Dashboard {
                                         } else {
                                             "Pause"
                                         })
-                                        .small()
+                                        .xsmall()
                                         .ghost()
                                         .tooltip(if self.history_paused {
                                             "Resume all rolling chart histories"
@@ -2488,7 +2492,7 @@ impl Render for Dashboard {
                                         } else {
                                             format!("Alerts ({})", self.unread_alerts)
                                         })
-                                        .small()
+                                        .xsmall()
                                         .ghost()
                                         .tooltip("Alert profiles, thresholds, and event history")
                                         .on_click(cx.listener(|dashboard, _, window, cx| {
@@ -2499,7 +2503,7 @@ impl Render for Dashboard {
                                     controls.child(
                                         Button::new("start-recording")
                                             .label("Record")
-                                            .small()
+                                            .xsmall()
                                             .ghost()
                                             .tooltip(recording_tooltip.clone())
                                             .on_click(cx.listener(|dashboard, _, _, cx| {
@@ -2516,7 +2520,7 @@ impl Render for Dashboard {
                                                 } else {
                                                     "Pause rec"
                                                 })
-                                                .small()
+                                                .xsmall()
                                                 .ghost()
                                                 .tooltip("Pause or resume CSV sample capture")
                                                 .on_click(cx.listener(|dashboard, _, _, cx| {
@@ -2526,7 +2530,7 @@ impl Render for Dashboard {
                                         .child(
                                             Button::new("stop-recording")
                                                 .label("Stop & save")
-                                                .small()
+                                                .xsmall()
                                                 .danger()
                                                 .tooltip(
                                                     "Stop recording and choose a CSV destination",
@@ -2549,17 +2553,17 @@ impl Render for Dashboard {
                         h_flex()
                             .gap_4()
                             .items_start()
-                            .child(self.render_cpu_card(cx))
-                            .child(self.render_memory_card(cx))
-                            .child(self.render_network_card(cx)),
+                            .child(self.render_cpu_card(dashboard_card_width, cx))
+                            .child(self.render_memory_card(dashboard_card_width, cx))
+                            .child(self.render_network_card(dashboard_card_width, cx)),
                     )
                     .child(
                         h_flex()
                             .w_full()
                             .gap_4()
-                            .child(self.render_disk_overview(cx))
-                            .child(self.render_pressure_overview(cx))
-                            .child(self.render_hardware_overview(cx)),
+                            .child(self.render_disk_overview(dashboard_card_width, cx))
+                            .child(self.render_pressure_overview(dashboard_card_width, cx))
+                            .child(self.render_hardware_overview(dashboard_card_width, cx)),
                     )
                     .child(match self.main_view {
                         MainView::Processes => self.render_processes(cx).into_any_element(),
