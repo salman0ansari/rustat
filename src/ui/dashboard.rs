@@ -215,6 +215,17 @@ impl Dashboard {
         cx.notify();
     }
 
+    fn cycle_history_range(&mut self, cx: &mut Context<Self>) {
+        let next = self.stats.history_range().next();
+        self.stats.set_history_range(next);
+        self.process_table.update(cx, |table, cx| {
+            table.delegate_mut().processes_mut().set_history_range(next);
+            table.refresh(cx);
+            cx.notify();
+        });
+        cx.notify();
+    }
+
     fn start_recording(&mut self, cx: &mut Context<Self>) {
         self.recorder.start();
         self.recording_feedback = Some("Recording started.".to_owned());
@@ -1657,6 +1668,16 @@ impl Render for Dashboard {
                         .child(
                             h_flex()
                                 .gap_1()
+                                .child(
+                                    Button::new("cycle-history-range")
+                                        .label(self.stats.history_range().label())
+                                        .small()
+                                        .ghost()
+                                        .tooltip("Chart history range · click for 60s, 5m, or 30m")
+                                        .on_click(cx.listener(|dashboard, _, _, cx| {
+                                            dashboard.cycle_history_range(cx);
+                                        })),
+                                )
                                 .child(
                                     Button::new("toggle-history-pause")
                                         .label(if self.history_paused {

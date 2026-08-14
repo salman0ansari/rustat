@@ -14,8 +14,46 @@ use sysinfo::{
 use crate::hardware::{GpuSnapshot, collect_gpus};
 use crate::psi::{PsiCollector, PsiSnapshot};
 
-pub const HISTORY_CAPACITY: usize = 60;
 pub const FORCE_KILL_GRACE: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HistoryRange {
+    #[default]
+    SixtySeconds,
+    FiveMinutes,
+    ThirtyMinutes,
+}
+
+impl HistoryRange {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::SixtySeconds => "60s",
+            Self::FiveMinutes => "5m",
+            Self::ThirtyMinutes => "30m",
+        }
+    }
+
+    pub const fn metric_capacity(self) -> usize {
+        match self {
+            Self::SixtySeconds => 60,
+            Self::FiveMinutes => 300,
+            Self::ThirtyMinutes => 1_800,
+        }
+    }
+
+    pub const fn process_capacity(self) -> usize {
+        // Process snapshots arrive every two seconds.
+        self.metric_capacity() / 2
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::SixtySeconds => Self::FiveMinutes,
+            Self::FiveMinutes => Self::ThirtyMinutes,
+            Self::ThirtyMinutes => Self::SixtySeconds,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct MetricSnapshot {
@@ -131,6 +169,7 @@ pub struct PollUpdate {
 pub struct SystemStats {
     latest: MetricSnapshot,
     history: VecDeque<HistorySample>,
+    history_range: HistoryRange,
 }
 
 impl SystemStats {
@@ -144,7 +183,8 @@ impl SystemStats {
             self.latest = metrics;
             return;
         }
-        if self.history.len() == HISTORY_CAPACITY {
+        let capacity = self.history_range.metric_capacity();
+        while self.history.len() >= capacity {
             self.history.pop_front();
         }
         self.history.push_back(HistorySample {
@@ -167,6 +207,18 @@ impl SystemStats {
 
     pub fn history(&self) -> &VecDeque<HistorySample> {
         &self.history
+    }
+
+    pub fn history_range(&self) -> HistoryRange {
+        self.history_range
+    }
+
+    pub fn set_history_range(&mut self, range: HistoryRange) {
+        self.history_range = range;
+        let capacity = range.metric_capacity();
+        while self.history.len() > capacity {
+            self.history.pop_front();
+        }
     }
 }
 
@@ -416,6 +468,7 @@ pub struct ProcessList {
     view_mode: ProcessViewMode,
     pending_termination: HashMap<ProcessIdentity, Instant>,
     history: HashMap<ProcessIdentity, VecDeque<ProcessHistorySample>>,
+    history_capacity: usize,
     refresh_sequence: u64,
     feedback: Option<InlineFeedback>,
     own_pid: u32,
@@ -439,6 +492,7 @@ impl ProcessList {
             view_mode: ProcessViewMode::Flat,
             pending_termination: HashMap::new(),
             history: HashMap::new(),
+            history_capacity: HistoryRange::default().process_capacity(),
             refresh_sequence: 0,
             feedback: None,
             own_pid,
@@ -463,7 +517,7 @@ impl ProcessList {
             self.refresh_sequence += 1;
             for process in &self.source {
                 let history = self.history.entry(process.identity).or_default();
-                if history.len() == HISTORY_CAPACITY {
+                while history.len() >= self.history_capacity {
                     history.pop_front();
                 }
                 history.push_back(ProcessHistorySample {
@@ -529,6 +583,15 @@ impl ProcessList {
 
     pub fn history(&self, identity: ProcessIdentity) -> Option<&VecDeque<ProcessHistorySample>> {
         self.history.get(&identity)
+    }
+
+    pub fn set_history_range(&mut self, range: HistoryRange) {
+        self.history_capacity = range.process_capacity();
+        for history in self.history.values_mut() {
+            while history.len() > self.history_capacity {
+                history.pop_front();
+            }
+        }
     }
 
     pub fn total_count(&self) -> usize {
@@ -911,7 +974,10 @@ mod tests {
                 ..MetricSnapshot::default()
             });
         }
-        assert_eq!(stats.history().len(), HISTORY_CAPACITY);
+        assert_eq!(
+            stats.history().len(),
+            HistoryRange::SixtySeconds.metric_capacity()
+        );
         assert_eq!(stats.history().front().unwrap().sequence, 5);
         assert_eq!(stats.history().back().unwrap().sequence, 64);
     }
@@ -930,6 +996,25 @@ mod tests {
         assert_eq!(stats.history().len(), 1);
         assert_eq!(stats.history().front().unwrap().sequence, 1);
         assert_eq!(stats.latest().cpu_percent, 27.5);
+    }
+
+    #[test]
+    fn history_range_changes_capacity_and_trims_old_samples() {
+        let mut stats = SystemStats::default();
+        stats.set_history_range(HistoryRange::FiveMinutes);
+        for sequence in 0..305 {
+            stats.apply(MetricSnapshot {
+                sequence,
+                ..MetricSnapshot::default()
+            });
+        }
+        assert_eq!(stats.history().len(), 300);
+        assert_eq!(stats.history().front().unwrap().sequence, 5);
+
+        stats.set_history_range(HistoryRange::SixtySeconds);
+        assert_eq!(stats.history().len(), 60);
+        assert_eq!(stats.history().front().unwrap().sequence, 245);
+        assert_eq!(stats.history_range(), HistoryRange::SixtySeconds);
     }
 
     #[test]
@@ -1017,13 +1102,33 @@ mod tests {
             start_time: 7,
         };
         let history = list.history(identity).unwrap();
-        assert_eq!(history.len(), HISTORY_CAPACITY);
-        assert_eq!(history.front().unwrap().sequence, 6);
+        assert_eq!(history.len(), HistoryRange::SixtySeconds.process_capacity());
+        assert_eq!(history.front().unwrap().sequence, 36);
         assert_eq!(history.back().unwrap().cpu_percent, 64.0);
 
         list.replace(Vec::new(), Instant::now());
         assert!(list.history(identity).is_none());
         assert!(list.process(identity).is_none());
+    }
+
+    #[test]
+    fn process_history_tracks_selected_time_range() {
+        let mut list = ProcessList::new(999);
+        list.set_history_range(HistoryRange::FiveMinutes);
+        for sample in 0..160 {
+            list.replace(
+                vec![process(7, "worker", sample as f32, sample, "Running")],
+                Instant::now(),
+            );
+        }
+        let identity = ProcessIdentity {
+            pid: 7,
+            start_time: 7,
+        };
+        assert_eq!(list.history(identity).unwrap().len(), 150);
+
+        list.set_history_range(HistoryRange::SixtySeconds);
+        assert_eq!(list.history(identity).unwrap().len(), 30);
     }
 
     #[test]
