@@ -27,7 +27,8 @@ use crate::{
 };
 
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
-const CARD_HEIGHT: f32 = 252.0;
+const CARD_HEIGHT: f32 = 232.0;
+const SYSTEM_ROW_HEIGHT: f32 = 112.0;
 
 fn accent() -> Hsla {
     rgb(0xc96b35).into()
@@ -379,6 +380,150 @@ impl Dashboard {
         )
     }
 
+    fn render_disk_overview(&self, cx: &App) -> impl IntoElement {
+        let current = self.stats.latest();
+        let history: Vec<HistorySample> = self.stats.history().iter().cloned().collect();
+        let chart = AreaChart::new(history)
+            .x(|sample| sample.sequence.to_string())
+            .y(|sample| sample.disk_read_bytes_per_second)
+            .stroke(accent())
+            .fill(accent().opacity(0.16))
+            .natural()
+            .y(|sample| sample.disk_write_bytes_per_second)
+            .stroke(accent_light())
+            .fill(accent_light().opacity(0.07))
+            .natural()
+            .tick_margin(8);
+        let primary = current
+            .disks
+            .iter()
+            .find(|disk| disk.mount_point == "/")
+            .or_else(|| current.disks.iter().max_by_key(|disk| disk.total_bytes));
+
+        h_flex()
+            .h(px(SYSTEM_ROW_HEIGHT))
+            .w_full()
+            .flex_none()
+            .overflow_hidden()
+            .rounded_lg()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().secondary)
+            .child(
+                v_flex()
+                    .h_full()
+                    .w(px(260.))
+                    .flex_none()
+                    .px_3()
+                    .justify_center()
+                    .gap_2()
+                    .border_r_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(Icon::new(IconName::GalleryVerticalEnd).text_color(accent()))
+                            .child(div().font_medium().child("Disk I/O"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("{} mounts", current.disks.len())),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_5()
+                            .child(
+                                v_flex()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("READ"),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_semibold()
+                                            .text_color(accent())
+                                            .child(format_rate(current.disk_read_bytes_per_second)),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("WRITE"),
+                                    )
+                                    .child(
+                                        div().font_semibold().text_color(accent_light()).child(
+                                            format_rate(current.disk_write_bytes_per_second),
+                                        ),
+                                    ),
+                            ),
+                    ),
+            )
+            .child(div().h_full().flex_1().p_2().child(chart))
+            .child(
+                v_flex()
+                    .h_full()
+                    .w(px(310.))
+                    .flex_none()
+                    .px_3()
+                    .justify_center()
+                    .gap_2()
+                    .border_l_1()
+                    .border_color(cx.theme().border)
+                    .when_some(primary, |panel, disk| {
+                        panel
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .child(div().font_medium().child(format!(
+                                        "{} · {}",
+                                        disk.mount_point, disk.file_system
+                                    )))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(format!("{:.1}% used", disk.used_percent())),
+                                    ),
+                            )
+                            .child(
+                                Progress::new()
+                                    .h_2()
+                                    .w_full()
+                                    .bg(accent())
+                                    .value(disk.used_percent()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!(
+                                        "{} used of {} · {}",
+                                        format_decimal_bytes(disk.used_bytes() as f64),
+                                        format_decimal_bytes(disk.total_bytes as f64),
+                                        disk.name
+                                    )),
+                            )
+                    })
+                    .when(primary.is_none(), |panel| {
+                        panel.child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("No mounted storage detected"),
+                        )
+                    }),
+            )
+    }
+
     fn render_inspector_field(
         &self,
         label: &'static str,
@@ -567,6 +712,24 @@ impl Dashboard {
                         "RUN TIME",
                         format_duration(process.run_time_seconds),
                         cx,
+                    ))
+                    .child(self.render_inspector_field(
+                        "DISK I/O",
+                        format!(
+                            "Read {} · Write {}",
+                            format_rate(process.disk_read_bytes_per_second),
+                            format_rate(process.disk_write_bytes_per_second)
+                        ),
+                        cx,
+                    ))
+                    .child(self.render_inspector_field(
+                        "TOTAL DISK I/O",
+                        format!(
+                            "Read {} · Write {}",
+                            format_decimal_bytes(process.total_disk_read_bytes as f64),
+                            format_decimal_bytes(process.total_disk_write_bytes as f64)
+                        ),
+                        cx,
                     )),
             )
     }
@@ -594,7 +757,7 @@ impl Dashboard {
         let table_for_dismiss = self.process_table.clone();
         v_flex()
             .flex_1()
-            .min_h(px(260.))
+            .min_h(px(180.))
             .overflow_hidden()
             .rounded_lg()
             .border_1()
@@ -737,6 +900,7 @@ impl Render for Dashboard {
                             .child(self.render_memory_card(cx))
                             .child(self.render_network_card(cx)),
                     )
+                    .child(self.render_disk_overview(cx))
                     .child(self.render_processes(cx)),
             )
     }

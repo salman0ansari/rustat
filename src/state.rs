@@ -6,7 +6,7 @@ use std::{
 };
 
 use sysinfo::{
-    Networks, Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, Signal, System,
+    Disks, Networks, Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, Signal, System,
     UpdateKind, Users,
 };
 
@@ -22,6 +22,9 @@ pub struct MetricSnapshot {
     pub memory_total: u64,
     pub download_bytes_per_second: f64,
     pub upload_bytes_per_second: f64,
+    pub disk_read_bytes_per_second: f64,
+    pub disk_write_bytes_per_second: f64,
+    pub disks: Vec<DiskSnapshot>,
 }
 
 impl MetricSnapshot {
@@ -36,6 +39,29 @@ pub struct HistorySample {
     pub cpu_percent: f64,
     pub download_bytes_per_second: f64,
     pub upload_bytes_per_second: f64,
+    pub disk_read_bytes_per_second: f64,
+    pub disk_write_bytes_per_second: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct DiskSnapshot {
+    pub name: String,
+    pub mount_point: String,
+    pub file_system: String,
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+    pub read_bytes_per_second: f64,
+    pub write_bytes_per_second: f64,
+}
+
+impl DiskSnapshot {
+    pub fn used_bytes(&self) -> u64 {
+        self.total_bytes.saturating_sub(self.available_bytes)
+    }
+
+    pub fn used_percent(&self) -> f32 {
+        percent(self.used_bytes(), self.total_bytes)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -57,6 +83,10 @@ pub struct ProcessSnapshot {
     pub memory_bytes: u64,
     pub virtual_memory_bytes: u64,
     pub run_time_seconds: u64,
+    pub disk_read_bytes_per_second: f64,
+    pub disk_write_bytes_per_second: f64,
+    pub total_disk_read_bytes: u64,
+    pub total_disk_write_bytes: u64,
     pub status: String,
 }
 
@@ -89,6 +119,8 @@ impl SystemStats {
             cpu_percent: f64::from(metrics.cpu_percent),
             download_bytes_per_second: metrics.download_bytes_per_second,
             upload_bytes_per_second: metrics.upload_bytes_per_second,
+            disk_read_bytes_per_second: metrics.disk_read_bytes_per_second,
+            disk_write_bytes_per_second: metrics.disk_write_bytes_per_second,
         });
         self.latest = metrics;
     }
@@ -106,9 +138,11 @@ impl SystemStats {
 pub struct SystemCollector {
     system: System,
     networks: Networks,
+    disks: Disks,
     users: Users,
     sequence: u64,
     last_sample: Instant,
+    last_process_sample: Instant,
 }
 
 impl SystemCollector {
@@ -117,12 +151,16 @@ impl SystemCollector {
         system.refresh_cpu_usage();
         let mut networks = Networks::new_with_refreshed_list();
         networks.refresh(true);
+        let disks = Disks::new_with_refreshed_list();
+        let now = Instant::now();
         Self {
             system,
             networks,
+            disks,
             users: Users::new_with_refreshed_list(),
             sequence: 0,
-            last_sample: Instant::now(),
+            last_sample: now,
+            last_process_sample: now,
         }
     }
 
@@ -134,22 +172,28 @@ impl SystemCollector {
         self.system.refresh_cpu_usage();
         self.system.refresh_memory();
         self.networks.refresh(true);
+        self.disks.refresh(true);
 
         self.sequence += 1;
         let processes = if self.sequence % 2 == 1 {
+            let process_elapsed = now
+                .saturating_duration_since(self.last_process_sample)
+                .as_secs_f64();
+            self.last_process_sample = now;
             self.system.refresh_processes_specifics(
                 ProcessesToUpdate::All,
                 true,
                 ProcessRefreshKind::nothing()
                     .with_cpu()
                     .with_memory()
+                    .with_disk_usage()
                     .with_user(UpdateKind::OnlyIfNotSet)
                     .with_cmd(UpdateKind::OnlyIfNotSet)
                     .with_exe(UpdateKind::OnlyIfNotSet)
                     .with_cwd(UpdateKind::OnlyIfNotSet)
                     .without_tasks(),
             );
-            Some(self.collect_processes())
+            Some(self.collect_processes(process_elapsed))
         } else {
             None
         };
@@ -174,6 +218,27 @@ impl SystemCollector {
                 )
             });
 
+        let disks = self
+            .disks
+            .list()
+            .iter()
+            .map(|disk| {
+                let usage = disk.usage();
+                DiskSnapshot {
+                    name: disk.name().to_string_lossy().into_owned(),
+                    mount_point: disk.mount_point().to_string_lossy().into_owned(),
+                    file_system: disk.file_system().to_string_lossy().into_owned(),
+                    total_bytes: disk.total_space(),
+                    available_bytes: disk.available_space(),
+                    read_bytes_per_second: rate_per_second(usage.read_bytes, elapsed),
+                    write_bytes_per_second: rate_per_second(usage.written_bytes, elapsed),
+                }
+            })
+            .collect::<Vec<_>>();
+        let disk_read_bytes_per_second = disks.iter().map(|disk| disk.read_bytes_per_second).sum();
+        let disk_write_bytes_per_second =
+            disks.iter().map(|disk| disk.write_bytes_per_second).sum();
+
         PollUpdate {
             metrics: MetricSnapshot {
                 sequence: self.sequence,
@@ -188,46 +253,56 @@ impl SystemCollector {
                 memory_total: self.system.total_memory(),
                 download_bytes_per_second: rate_per_second(received, elapsed),
                 upload_bytes_per_second: rate_per_second(transmitted, elapsed),
+                disk_read_bytes_per_second,
+                disk_write_bytes_per_second,
+                disks,
             },
             processes,
         }
     }
 
-    fn collect_processes(&self) -> Vec<ProcessSnapshot> {
+    fn collect_processes(&self, elapsed: f64) -> Vec<ProcessSnapshot> {
         self.system
             .processes()
             .iter()
-            .map(|(pid, process)| ProcessSnapshot {
-                identity: ProcessIdentity {
-                    pid: pid.as_u32(),
-                    start_time: process.start_time(),
-                },
-                parent_pid: process.parent().map(|pid| pid.as_u32()),
-                name: process.name().to_string_lossy().into_owned(),
-                command: process
-                    .cmd()
-                    .iter()
-                    .map(|part| part.to_string_lossy().into_owned())
-                    .collect::<Vec<_>>()
-                    .join(" "),
-                executable: process
-                    .exe()
-                    .map(|path| path.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-                current_directory: process
-                    .cwd()
-                    .map(|path| path.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-                user: process
-                    .user_id()
-                    .and_then(|id| self.users.get_user_by_id(id))
-                    .map(|user| user.name().to_owned())
-                    .unwrap_or_else(|| "Unknown".to_owned()),
-                cpu_percent: process.cpu_usage(),
-                memory_bytes: process.memory(),
-                virtual_memory_bytes: process.virtual_memory(),
-                run_time_seconds: process.run_time(),
-                status: format_process_status(process.status()).to_owned(),
+            .map(|(pid, process)| {
+                let disk_usage = process.disk_usage();
+                ProcessSnapshot {
+                    identity: ProcessIdentity {
+                        pid: pid.as_u32(),
+                        start_time: process.start_time(),
+                    },
+                    parent_pid: process.parent().map(|pid| pid.as_u32()),
+                    name: process.name().to_string_lossy().into_owned(),
+                    command: process
+                        .cmd()
+                        .iter()
+                        .map(|part| part.to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    executable: process
+                        .exe()
+                        .map(|path| path.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    current_directory: process
+                        .cwd()
+                        .map(|path| path.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    user: process
+                        .user_id()
+                        .and_then(|id| self.users.get_user_by_id(id))
+                        .map(|user| user.name().to_owned())
+                        .unwrap_or_else(|| "Unknown".to_owned()),
+                    cpu_percent: process.cpu_usage(),
+                    memory_bytes: process.memory(),
+                    virtual_memory_bytes: process.virtual_memory(),
+                    run_time_seconds: process.run_time(),
+                    disk_read_bytes_per_second: rate_per_second(disk_usage.read_bytes, elapsed),
+                    disk_write_bytes_per_second: rate_per_second(disk_usage.written_bytes, elapsed),
+                    total_disk_read_bytes: disk_usage.total_read_bytes,
+                    total_disk_write_bytes: disk_usage.total_written_bytes,
+                    status: format_process_status(process.status()).to_owned(),
+                }
             })
             .collect()
     }
@@ -594,6 +669,10 @@ mod tests {
             memory_bytes: memory,
             virtual_memory_bytes: memory.saturating_mul(2),
             run_time_seconds: 60,
+            disk_read_bytes_per_second: 0.0,
+            disk_write_bytes_per_second: 0.0,
+            total_disk_read_bytes: 0,
+            total_disk_write_bytes: 0,
             status: status.to_owned(),
         }
     }
@@ -766,6 +845,30 @@ mod tests {
         assert_eq!(format_decimal_bytes(1_500.0), "1.5 kB");
         assert_eq!(format_rate(2_000_000.0), "2.0 MB/s");
         assert_eq!(memory_megabytes(25_000_000), 25.0);
+    }
+
+    #[test]
+    fn disk_usage_saturates_and_handles_zero_capacity() {
+        let disk = DiskSnapshot {
+            name: "nvme0n1".to_owned(),
+            mount_point: "/".to_owned(),
+            file_system: "ext4".to_owned(),
+            total_bytes: 1_000,
+            available_bytes: 250,
+            read_bytes_per_second: rate_per_second(2_000, 2.0),
+            write_bytes_per_second: rate_per_second(1_000, 2.0),
+        };
+        assert_eq!(disk.used_bytes(), 750);
+        assert_eq!(disk.used_percent(), 75.0);
+        assert_eq!(disk.read_bytes_per_second, 1_000.0);
+
+        let empty = DiskSnapshot {
+            total_bytes: 0,
+            available_bytes: 1,
+            ..disk
+        };
+        assert_eq!(empty.used_bytes(), 0);
+        assert_eq!(empty.used_percent(), 0.0);
     }
 
     #[test]
