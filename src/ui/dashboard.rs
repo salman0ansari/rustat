@@ -6,7 +6,7 @@ use gpui::{
     prelude::FluentBuilder as _, px, relative, rgb,
 };
 use gpui_component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, TitleBar,
     button::{Button, ButtonVariants as _},
     chart::AreaChart,
     h_flex,
@@ -450,25 +450,25 @@ impl Render for Dashboard {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(
-                h_flex()
-                    .px_4()
-                    .py_3()
-                    .gap_2()
-                    .child(div().text_xl().font_semibold().child("Rustat"))
-                    .child(div().text_xs().text_color(accent()).child("LIVE"))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("Rust + stats"),
-                    ),
+                TitleBar::new().child(
+                    h_flex()
+                        .h_full()
+                        .gap_2()
+                        .child(div().text_lg().font_semibold().child("Rustat"))
+                        .child(div().text_xs().text_color(accent()).child("LIVE"))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Rust + stats"),
+                        ),
+                ),
             )
             .child(
                 v_flex()
                     .flex_1()
                     .overflow_hidden()
-                    .px_4()
-                    .pb_4()
+                    .p_4()
                     .gap_4()
                     .child(
                         h_flex()
