@@ -131,6 +131,20 @@ pub struct ProcessIdentity {
     pub start_time: u64,
 }
 
+impl ProcessIdentity {
+    pub fn storage_key(self) -> String {
+        format!("{}:{}", self.pid, self.start_time)
+    }
+
+    pub fn from_storage_key(value: &str) -> Option<Self> {
+        let (pid, start_time) = value.split_once(':')?;
+        Some(Self {
+            pid: pid.parse().ok()?,
+            start_time: start_time.parse().ok()?,
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ProcessSnapshot {
     pub identity: ProcessIdentity,
@@ -473,6 +487,7 @@ pub struct ProcessList {
     pending_termination: HashMap<ProcessIdentity, Instant>,
     history: HashMap<ProcessIdentity, VecDeque<ProcessHistorySample>>,
     history_capacity: usize,
+    favorites: HashSet<ProcessIdentity>,
     refresh_sequence: u64,
     feedback: Option<InlineFeedback>,
     own_pid: u32,
@@ -497,6 +512,7 @@ impl ProcessList {
             pending_termination: HashMap::new(),
             history: HashMap::new(),
             history_capacity: HistoryRange::default().process_capacity(),
+            favorites: HashSet::new(),
             refresh_sequence: 0,
             feedback: None,
             own_pid,
@@ -583,6 +599,30 @@ impl ProcessList {
         self.source
             .iter()
             .find(|process| process.identity == identity)
+    }
+
+    pub fn set_favorites(&mut self, favorites: impl IntoIterator<Item = ProcessIdentity>) {
+        self.favorites = favorites.into_iter().collect();
+        self.rebuild_visible();
+    }
+
+    pub fn toggle_favorite(&mut self, identity: ProcessIdentity) -> bool {
+        let is_favorite = if self.favorites.remove(&identity) {
+            false
+        } else {
+            self.favorites.insert(identity);
+            true
+        };
+        self.rebuild_visible();
+        is_favorite
+    }
+
+    pub fn is_favorite(&self, identity: ProcessIdentity) -> bool {
+        self.favorites.contains(&identity)
+    }
+
+    pub fn favorites(&self) -> &HashSet<ProcessIdentity> {
+        &self.favorites
     }
 
     pub fn history(&self, identity: ProcessIdentity) -> Option<&VecDeque<ProcessHistorySample>> {
@@ -672,8 +712,12 @@ impl ProcessList {
                         process
                     })
                     .collect();
-                self.visible
-                    .sort_by(|left, right| compare_processes(left, right, column, direction));
+                self.visible.sort_by(|left, right| {
+                    self.favorites
+                        .contains(&right.identity)
+                        .cmp(&self.favorites.contains(&left.identity))
+                        .then_with(|| compare_processes(left, right, column, direction))
+                });
             }
             ProcessViewMode::Tree => {
                 self.visible = build_process_tree(
@@ -1098,6 +1142,41 @@ mod tests {
         list.set_query("FIRE");
         assert_eq!(list.visible().len(), 1);
         assert_eq!(list.visible()[0].name, "Firefox");
+    }
+
+    #[test]
+    fn favorite_processes_are_pinned_in_flat_view() {
+        let mut list = ProcessList::new(999);
+        list.replace(
+            vec![
+                process(1, "busy", 90.0, 10, "Running"),
+                process(2, "favorite", 1.0, 10, "Sleeping"),
+            ],
+            Instant::now(),
+        );
+        let identity = ProcessIdentity {
+            pid: 2,
+            start_time: 2,
+        };
+        assert!(list.toggle_favorite(identity));
+        assert_eq!(list.visible()[0].identity, identity);
+        assert!(list.is_favorite(identity));
+        assert!(!list.toggle_favorite(identity));
+        assert_eq!(list.visible()[0].identity.pid, 1);
+    }
+
+    #[test]
+    fn favorite_identity_storage_rejects_reused_or_malformed_keys() {
+        let identity = ProcessIdentity {
+            pid: 42,
+            start_time: 123_456,
+        };
+        assert_eq!(
+            ProcessIdentity::from_storage_key(&identity.storage_key()),
+            Some(identity)
+        );
+        assert_eq!(ProcessIdentity::from_storage_key("42"), None);
+        assert_eq!(ProcessIdentity::from_storage_key("x:1"), None);
     }
 
     #[test]

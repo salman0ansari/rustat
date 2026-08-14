@@ -365,16 +365,18 @@ impl TableDelegate for ProcessTableDelegate {
                 .text_color(cx.theme().muted_foreground)
                 .child(process.identity.pid.to_string())
                 .into_any_element(),
-            Some(ProcessColumn::Name) => div()
-                .pl(px((process.tree_depth as f32) * 16.))
-                .text_sm()
-                .truncate()
-                .child(if process.tree_depth > 0 {
-                    format!("↳ {}", process.name)
-                } else {
-                    process.name
-                })
-                .into_any_element(),
+            Some(ProcessColumn::Name) => {
+                let is_favorite = self.processes.is_favorite(process.identity);
+                let tree_prefix = if process.tree_depth > 0 { "↳ " } else { "" };
+                let favorite_prefix = if is_favorite { "★ " } else { "" };
+                div()
+                    .pl(px((process.tree_depth as f32) * 16.))
+                    .text_sm()
+                    .truncate()
+                    .when(is_favorite, |cell| cell.text_color(cx.theme().primary))
+                    .child(format!("{tree_prefix}{favorite_prefix}{}", process.name))
+                    .into_any_element()
+            }
             Some(ProcessColumn::User) => div()
                 .text_xs()
                 .truncate()

@@ -85,18 +85,23 @@ impl Dashboard {
             .into_iter()
             .map(str::to_owned)
             .collect::<Vec<_>>();
+        let saved_favorites = settings
+            .get_list("process.favorites")
+            .into_iter()
+            .filter_map(ProcessIdentity::from_storage_key)
+            .collect::<Vec<_>>();
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filter processes by name…"));
         let process_table = cx.new(|cx| {
             let saved_ids = saved_columns.iter().map(String::as_str).collect::<Vec<_>>();
-            TableState::new(
-                ProcessTableDelegate::with_column_ids(&saved_ids),
-                window,
-                cx,
-            )
-            .col_selectable(false)
-            .row_selectable(true)
-            .col_movable(false)
+            let mut delegate = ProcessTableDelegate::with_column_ids(&saved_ids);
+            delegate
+                .processes_mut()
+                .set_favorites(saved_favorites.iter().copied());
+            TableState::new(delegate, window, cx)
+                .col_selectable(false)
+                .row_selectable(true)
+                .col_movable(false)
         });
 
         let table_for_search = process_table.clone();
@@ -285,6 +290,42 @@ impl Dashboard {
             cx.notify();
         });
         self.persist_process_columns(cx);
+        cx.notify();
+    }
+
+    fn toggle_process_favorite(&mut self, identity: ProcessIdentity, cx: &mut Context<Self>) {
+        self.process_table.update(cx, |table, cx| {
+            table
+                .delegate_mut()
+                .processes_mut()
+                .toggle_favorite(identity);
+            table.refresh(cx);
+            cx.notify();
+        });
+        let mut favorite_keys = self
+            .process_table
+            .read(cx)
+            .delegate()
+            .processes()
+            .favorites()
+            .iter()
+            .copied()
+            .map(ProcessIdentity::storage_key)
+            .collect::<Vec<_>>();
+        favorite_keys.sort_unstable();
+        self.settings.set_list(
+            "process.favorites",
+            favorite_keys.iter().map(String::as_str),
+        );
+        if let Err(error) = self.settings.save() {
+            self.process_table.update(cx, |table, cx| {
+                table
+                    .delegate_mut()
+                    .processes_mut()
+                    .mark_error(format!("Could not save process favorites: {error}"));
+                cx.notify();
+            });
+        }
         cx.notify();
     }
 
@@ -1274,6 +1315,13 @@ impl Dashboard {
             .fill(accent_light().opacity(0.10))
             .natural()
             .tick_margin(8);
+        let is_favorite = self
+            .process_table
+            .read(cx)
+            .delegate()
+            .processes()
+            .is_favorite(process.identity);
+        let favorite_identity = process.identity;
 
         v_flex()
             .w(px(360.))
@@ -1297,15 +1345,34 @@ impl Dashboard {
                             .child(div().font_semibold().child("Process inspector")),
                     )
                     .child(
-                        Button::new("close-process-inspector")
-                            .icon(IconName::Close)
-                            .ghost()
-                            .small()
-                            .tooltip("Close process inspector")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.selected_process = None;
-                                cx.notify();
-                            })),
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                Button::new("favorite-process")
+                                    .icon(IconName::Star)
+                                    .small()
+                                    .ghost()
+                                    .when(is_favorite, |button| button.primary())
+                                    .tooltip(if is_favorite {
+                                        "Remove process from favorites"
+                                    } else {
+                                        "Pin process to the top of the flat list"
+                                    })
+                                    .on_click(cx.listener(move |dashboard, _, _, cx| {
+                                        dashboard.toggle_process_favorite(favorite_identity, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("close-process-inspector")
+                                    .icon(IconName::Close)
+                                    .ghost()
+                                    .small()
+                                    .tooltip("Close process inspector")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.selected_process = None;
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             )
             .child(
