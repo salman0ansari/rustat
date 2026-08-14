@@ -91,8 +91,9 @@ impl Dashboard {
             .into_iter()
             .filter_map(ProcessIdentity::from_storage_key)
             .collect::<Vec<_>>();
-        let search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Filter processes by name…"));
+        let search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Search · cpu>20 ram>500 status:running")
+        });
         let process_table = cx.new(|cx| {
             let saved_ids = saved_columns.iter().map(String::as_str).collect::<Vec<_>>();
             let mut delegate = ProcessTableDelegate::with_column_ids(&saved_ids);

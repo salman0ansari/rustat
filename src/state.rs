@@ -485,6 +485,129 @@ struct ExitedProcess {
     exited_at: Instant,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NumericOperator {
+    Greater,
+    GreaterOrEqual,
+    Less,
+    LessOrEqual,
+    Equal,
+}
+
+impl NumericOperator {
+    fn matches(self, actual: f64, expected: f64) -> bool {
+        match self {
+            Self::Greater => actual > expected,
+            Self::GreaterOrEqual => actual >= expected,
+            Self::Less => actual < expected,
+            Self::LessOrEqual => actual <= expected,
+            Self::Equal => (actual - expected).abs() < 0.000_1,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum ProcessPredicate {
+    Text(String),
+    Name(String),
+    User(String),
+    Status(String),
+    Command(String),
+    Pid(u32),
+    Cpu(NumericOperator, f64),
+    RamMegabytes(NumericOperator, f64),
+}
+
+#[derive(Clone, Debug, Default)]
+struct ProcessQuery {
+    predicates: Vec<ProcessPredicate>,
+}
+
+impl ProcessQuery {
+    fn parse(raw: &str) -> Self {
+        let predicates = raw
+            .split_whitespace()
+            .map(|token| {
+                let lowered = token.to_lowercase();
+                if let Some((field, value)) = lowered.split_once(':') {
+                    let predicate = match field {
+                        "name" if !value.is_empty() => ProcessPredicate::Name(value.to_owned()),
+                        "user" if !value.is_empty() => ProcessPredicate::User(value.to_owned()),
+                        "status" if !value.is_empty() => ProcessPredicate::Status(value.to_owned()),
+                        "cmd" | "command" if !value.is_empty() => {
+                            ProcessPredicate::Command(value.to_owned())
+                        }
+                        "pid" => value
+                            .parse()
+                            .map(ProcessPredicate::Pid)
+                            .unwrap_or_else(|_| ProcessPredicate::Text(lowered.clone())),
+                        _ => ProcessPredicate::Text(lowered.clone()),
+                    };
+                    return predicate;
+                }
+
+                if let Some((field, operator, value)) = split_numeric_predicate(&lowered) {
+                    let number = value
+                        .trim_end_matches('%')
+                        .trim_end_matches("mb")
+                        .parse::<f64>();
+                    if let Ok(number) = number {
+                        return match field {
+                            "cpu" => ProcessPredicate::Cpu(operator, number),
+                            "ram" | "mem" | "memory" => {
+                                ProcessPredicate::RamMegabytes(operator, number)
+                            }
+                            "pid" if operator == NumericOperator::Equal => value
+                                .parse()
+                                .map(ProcessPredicate::Pid)
+                                .unwrap_or_else(|_| ProcessPredicate::Text(lowered.clone())),
+                            _ => ProcessPredicate::Text(lowered.clone()),
+                        };
+                    }
+                }
+                ProcessPredicate::Text(lowered)
+            })
+            .collect();
+        Self { predicates }
+    }
+
+    fn matches(&self, process: &ProcessSnapshot) -> bool {
+        self.predicates.iter().all(|predicate| match predicate {
+            ProcessPredicate::Text(value) | ProcessPredicate::Name(value) => {
+                process.name.to_lowercase().contains(value)
+            }
+            ProcessPredicate::User(value) => process.user.to_lowercase().contains(value),
+            ProcessPredicate::Status(value) => process.status.to_lowercase().contains(value),
+            ProcessPredicate::Command(value) => process.command.to_lowercase().contains(value),
+            ProcessPredicate::Pid(pid) => process.identity.pid == *pid,
+            ProcessPredicate::Cpu(operator, value) => {
+                operator.matches(f64::from(process.cpu_percent), *value)
+            }
+            ProcessPredicate::RamMegabytes(operator, value) => {
+                operator.matches(process.memory_bytes as f64 / 1_000_000.0, *value)
+            }
+        })
+    }
+}
+
+fn split_numeric_predicate(value: &str) -> Option<(&str, NumericOperator, &str)> {
+    for (symbol, operator) in [
+        (">=", NumericOperator::GreaterOrEqual),
+        ("<=", NumericOperator::LessOrEqual),
+        (">", NumericOperator::Greater),
+        ("<", NumericOperator::Less),
+        ("=", NumericOperator::Equal),
+    ] {
+        if let Some((field, value)) = value.split_once(symbol)
+            && !field.is_empty()
+            && !value.is_empty()
+        {
+            return Some((field, operator, value));
+        }
+    }
+    None
+}
+
 #[derive(Clone, Debug)]
 pub struct InlineFeedback {
     pub message: String,
@@ -496,6 +619,7 @@ pub struct ProcessList {
     source: Vec<ProcessSnapshot>,
     visible: Vec<ProcessSnapshot>,
     query: String,
+    parsed_query: ProcessQuery,
     sort_column: SortColumn,
     sort_direction: SortDirection,
     view_mode: ProcessViewMode,
@@ -523,6 +647,7 @@ impl ProcessList {
             source: Vec::new(),
             visible: Vec::new(),
             query: String::new(),
+            parsed_query: ProcessQuery::default(),
             sort_column: SortColumn::Cpu,
             sort_direction: SortDirection::Descending,
             view_mode: ProcessViewMode::Flat,
@@ -640,7 +765,8 @@ impl ProcessList {
     }
 
     pub fn set_query(&mut self, query: impl Into<String>) {
-        self.query = query.into().trim().to_lowercase();
+        self.query = query.into().trim().to_owned();
+        self.parsed_query = ProcessQuery::parse(&self.query);
         self.rebuild_visible();
     }
 
@@ -798,9 +924,7 @@ impl ProcessList {
                     .source
                     .iter()
                     .chain(self.recently_exited.values().map(|exited| &exited.snapshot))
-                    .filter(|process| {
-                        self.query.is_empty() || process.name.to_lowercase().contains(&self.query)
-                    })
+                    .filter(|process| self.parsed_query.matches(process))
                     .cloned()
                     .map(|mut process| {
                         process.tree_depth = 0;
@@ -822,17 +946,14 @@ impl ProcessList {
             ProcessViewMode::Tree => {
                 self.visible = build_process_tree(
                     &self.source,
-                    &self.query,
+                    &self.parsed_query,
                     self.sort_column,
                     self.sort_direction,
                 );
                 self.visible.extend(
                     self.recently_exited
                         .values()
-                        .filter(|exited| {
-                            self.query.is_empty()
-                                || exited.snapshot.name.to_lowercase().contains(&self.query)
-                        })
+                        .filter(|exited| self.parsed_query.matches(&exited.snapshot))
                         .map(|exited| exited.snapshot.clone()),
                 );
             }
@@ -870,7 +991,7 @@ fn compare_processes(
 
 fn build_process_tree(
     processes: &[ProcessSnapshot],
-    query: &str,
+    query: &ProcessQuery,
     column: SortColumn,
     direction: SortDirection,
 ) -> Vec<ProcessSnapshot> {
@@ -879,10 +1000,7 @@ fn build_process_tree(
         .map(|process| (process.identity.pid, process))
         .collect::<HashMap<_, _>>();
     let mut included = HashSet::new();
-    for process in processes
-        .iter()
-        .filter(|process| query.is_empty() || process.name.to_lowercase().contains(query))
-    {
+    for process in processes.iter().filter(|process| query.matches(process)) {
         let mut cursor = Some(process.identity.pid);
         let mut chain = HashSet::new();
         while let Some(pid) = cursor {
@@ -1251,6 +1369,53 @@ mod tests {
         list.set_query("FIRE");
         assert_eq!(list.visible().len(), 1);
         assert_eq!(list.visible()[0].name, "Firefox");
+    }
+
+    #[test]
+    fn structured_process_query_combines_text_and_fields() {
+        let mut list = ProcessList::new(999);
+        let mut chrome = process(42, "Chrome Renderer", 211.2, 750_000_000, "Running");
+        chrome.user = "Apex".to_owned();
+        chrome.command = "chrome --type=renderer".to_owned();
+        list.replace(
+            vec![
+                chrome,
+                process(7, "chrome helper", 5.0, 100_000_000, "Sleeping"),
+                process(8, "worker", 90.0, 900_000_000, "Running"),
+            ],
+            Instant::now(),
+        );
+
+        list.set_query("chrome cpu>200 ram>=750 status:RUN user:apex cmd:renderer");
+        assert_eq!(list.visible().len(), 1);
+        assert_eq!(list.visible()[0].identity.pid, 42);
+
+        list.set_query("pid=42 cpu<=211.2 memory<751mb");
+        assert_eq!(list.visible().len(), 1);
+        assert_eq!(list.visible()[0].identity.pid, 42);
+
+        list.set_query("ram>2000");
+        assert!(list.visible().is_empty());
+    }
+
+    #[test]
+    fn structured_query_in_tree_view_keeps_matching_ancestors() {
+        let mut parent = process(1, "supervisor", 1.0, 10, "Sleeping");
+        let mut child = process(2, "worker", 75.0, 10, "Running");
+        child.parent_pid = Some(parent.identity.pid);
+        parent.user = "root".to_owned();
+        let mut list = ProcessList::new(999);
+        list.replace(vec![parent, child], Instant::now());
+        list.set_view_mode(ProcessViewMode::Tree);
+        list.set_query("cpu>50 status:running");
+
+        assert_eq!(
+            list.visible()
+                .iter()
+                .map(|process| process.identity.pid)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
     }
 
     #[test]
