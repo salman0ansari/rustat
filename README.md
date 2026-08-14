@@ -3,17 +3,25 @@
 Rustat (Rust + stat) is a real-time Linux system monitor built in Rust with
 [GPUI](https://github.com/zed-industries/zed) and
 [gpui-component](https://github.com/longbridge/gpui-component). It presents CPU,
-memory, and network history above a virtualized, sortable process table.
+memory, swap, network, disk, sensor, GPU, and process activity in one native
+GPU-accelerated dashboard.
 
 ![Rustat dashboard](docs/rustat-dashboard.png)
 
 ## Features
 
 - Overall and per-core CPU usage with a rolling 60-second chart
-- Used/total memory with a live percentage bar
+- Used/total memory and swap with live percentage bars
 - Aggregate non-loopback download and upload rates with a two-series chart
+- Aggregate disk read/write throughput, a 60-second chart, and mounted-storage
+  capacity
+- Linux temperature sensors and best-effort Intel, AMD, and NVIDIA GPU usage,
+  temperature, and VRAM reporting
 - Virtualized process table with name filtering and sortable PID, name, CPU,
   memory, and status columns
+- Flat and hierarchical process-tree modes with ancestor-aware filtering
+- Click-to-open process inspector with rolling CPU/RAM history, command,
+  executable, user, parent, uptime, virtual memory, and per-process disk I/O
 - Confirmed SIGTERM, followed by a separately confirmed SIGKILL option when a
   process remains alive for three seconds
 - PID/start-time revalidation before every signal, inline errors, and protection
@@ -43,7 +51,10 @@ sudo pacman -S --needed base-devel clang cmake pkgconf fontconfig wayland \
 
 A Vulkan-capable graphics driver and a running X11 or Wayland desktop session
 are required. The pinned `rust-toolchain.toml` installs Rust 1.94.0 through
-rustup when necessary.
+rustup when necessary. NVIDIA details use `nvidia-smi` when the proprietary
+driver exposes it; Intel and AMD details are read from Linux sysfs. Missing
+hardware interfaces are shown as unavailable and do not prevent Rustat from
+running.
 
 ## Run
 
@@ -114,14 +125,18 @@ and the new tag, with links to each commit and a full comparison link.
   shared dark theme.
 - `src/state.rs` owns immutable snapshots, history buffers, sorting/filtering,
   the background `sysinfo` collector, and the isolated process-signal boundary.
+- `src/hardware.rs` contains best-effort Linux GPU discovery and parsers without
+  making hardware-specific tools mandatory.
 - `src/ui/dashboard.rs` schedules one-second background polls and renders the
-  metric cards, charts, search field, and main layout.
+  metric cards, charts, hardware row, process inspector, search field, and main
+  layout.
 - `src/ui/processes.rs` implements the virtual table delegate, sorting, process
   actions, confirmations, and asynchronous signal results.
 
-The collector primes CPU and network counters before publishing data. Metrics
-are sampled every second, while the heavier process refresh runs every two
-seconds. Network rates use byte deltas divided by the actual elapsed time.
+The collector primes CPU, network, and disk counters before publishing data.
+Metrics are sampled every second, while the heavier process and GPU refreshes
+run every two seconds. Network, disk, and per-process I/O rates use byte deltas
+divided by the actual elapsed time.
 
 ## Kill safety
 
