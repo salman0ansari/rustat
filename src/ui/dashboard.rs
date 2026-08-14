@@ -5,7 +5,7 @@ use std::{
 };
 
 use gpui::{
-    App, AppContext as _, Context, Div, Entity, FocusHandle, Focusable as _, Hsla,
+    App, AppContext as _, ClipboardItem, Context, Div, Entity, FocusHandle, Focusable as _, Hsla,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _, Subscription,
     Window, div, linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, relative,
     rgb,
@@ -63,6 +63,7 @@ pub struct Dashboard {
     process_table: Entity<TableState<ProcessTableDelegate>>,
     search_input: Entity<InputState>,
     selected_process: Option<ProcessIdentity>,
+    copied_process: Option<ProcessIdentity>,
     history_paused: bool,
     alerts_enabled: bool,
     alert_thresholds: AlertThresholds,
@@ -155,6 +156,7 @@ impl Dashboard {
             process_table,
             search_input,
             selected_process: None,
+            copied_process: None,
             history_paused: false,
             alerts_enabled: true,
             alert_thresholds: AlertThresholds::recommended(),
@@ -326,6 +328,23 @@ impl Dashboard {
                 cx.notify();
             });
         }
+        cx.notify();
+    }
+
+    fn copy_process_details(&mut self, process: ProcessSnapshot, cx: &mut Context<Self>) {
+        let identity = process.identity;
+        cx.write_to_clipboard(ClipboardItem::new_string(format_process_details(&process)));
+        self.copied_process = Some(identity);
+        cx.spawn(async move |this, cx| {
+            Timer::after(Duration::from_millis(1_500)).await;
+            let _ = this.update(cx, |dashboard, cx| {
+                if dashboard.copied_process == Some(identity) {
+                    dashboard.copied_process = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -1322,6 +1341,8 @@ impl Dashboard {
             .processes()
             .is_favorite(process.identity);
         let favorite_identity = process.identity;
+        let copy_process = process.clone();
+        let was_copied = self.copied_process == Some(process.identity);
 
         v_flex()
             .w(px(360.))
@@ -1347,6 +1368,21 @@ impl Dashboard {
                     .child(
                         h_flex()
                             .gap_1()
+                            .child(
+                                Button::new("copy-process-details")
+                                    .icon(if was_copied {
+                                        IconName::Check
+                                    } else {
+                                        IconName::Copy
+                                    })
+                                    .label(if was_copied { "Copied" } else { "Copy" })
+                                    .small()
+                                    .ghost()
+                                    .tooltip("Copy all process details to the clipboard")
+                                    .on_click(cx.listener(move |dashboard, _, _, cx| {
+                                        dashboard.copy_process_details(copy_process.clone(), cx);
+                                    })),
+                            )
                             .child(
                                 Button::new("favorite-process")
                                     .icon(IconName::Star)
@@ -1727,6 +1763,49 @@ fn format_duration(seconds: u64) -> String {
     }
 }
 
+fn format_process_details(process: &ProcessSnapshot) -> String {
+    let parent_pid = process
+        .parent_pid
+        .map(|pid| pid.to_string())
+        .unwrap_or_else(|| "None".to_owned());
+    format!(
+        "Rustat process details\n\
+Name: {}\n\
+PID: {}\n\
+Start time: {}\n\
+Parent PID: {parent_pid}\n\
+User: {}\n\
+Status: {}\n\
+CPU: {:.1}%\n\
+Resident memory: {}\n\
+Virtual memory: {}\n\
+Run time: {}\n\
+Disk read rate: {}\n\
+Disk write rate: {}\n\
+Total disk read: {}\n\
+Total disk write: {}\n\
+Executable: {}\n\
+Working directory: {}\n\
+Command: {}",
+        process.name,
+        process.identity.pid,
+        process.identity.start_time,
+        process.user,
+        process.status,
+        process.cpu_percent,
+        format_decimal_bytes(process.memory_bytes as f64),
+        format_decimal_bytes(process.virtual_memory_bytes as f64),
+        format_duration(process.run_time_seconds),
+        format_rate(process.disk_read_bytes_per_second),
+        format_rate(process.disk_write_bytes_per_second),
+        format_decimal_bytes(process.total_disk_read_bytes as f64),
+        format_decimal_bytes(process.total_disk_write_bytes as f64),
+        process.executable,
+        process.current_directory,
+        process.command,
+    )
+}
+
 fn unix_timestamp_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2012,5 +2091,44 @@ impl Render for Dashboard {
             )
             .children(sheet_layer)
             .children(dialog_layer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_process_details;
+    use crate::state::{ProcessIdentity, ProcessSnapshot};
+
+    #[test]
+    fn copied_process_details_include_identity_and_diagnostics() {
+        let process = ProcessSnapshot {
+            identity: ProcessIdentity {
+                pid: 42,
+                start_time: 123,
+            },
+            parent_pid: Some(7),
+            tree_depth: 0,
+            name: "worker".to_owned(),
+            command: "worker --serve".to_owned(),
+            executable: "/usr/bin/worker".to_owned(),
+            current_directory: "/srv/app".to_owned(),
+            user: "apex".to_owned(),
+            cpu_percent: 12.5,
+            memory_bytes: 250_000_000,
+            virtual_memory_bytes: 500_000_000,
+            run_time_seconds: 125,
+            disk_read_bytes_per_second: 2_000.0,
+            disk_write_bytes_per_second: 3_000.0,
+            total_disk_read_bytes: 4_000,
+            total_disk_write_bytes: 5_000,
+            status: "Running".to_owned(),
+        };
+
+        let details = format_process_details(&process);
+        assert!(details.starts_with("Rustat process details\nName: worker\nPID: 42"));
+        assert!(details.contains("Start time: 123\nParent PID: 7"));
+        assert!(details.contains("CPU: 12.5%"));
+        assert!(details.contains("Resident memory: 250.0 MB"));
+        assert!(details.contains("Command: worker --serve"));
     }
 }
