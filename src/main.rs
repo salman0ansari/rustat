@@ -3,6 +3,7 @@
 mod hardware;
 mod network;
 mod psi;
+mod radar;
 mod recording;
 mod settings;
 mod state;

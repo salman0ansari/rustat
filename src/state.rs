@@ -794,6 +794,10 @@ impl ProcessList {
         &self.visible
     }
 
+    pub fn source(&self) -> &[ProcessSnapshot] {
+        &self.source
+    }
+
     pub fn process(&self, identity: ProcessIdentity) -> Option<&ProcessSnapshot> {
         self.source
             .iter()

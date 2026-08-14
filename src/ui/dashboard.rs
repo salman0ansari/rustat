@@ -26,6 +26,7 @@ use smol::Timer;
 
 use crate::{
     ConfigureProcessTable, FocusSearch, OpenAlerts, ToggleHistory, ToggleRecording,
+    radar::{BottleneckReport, BottleneckSeverity, evaluate_bottleneck},
     recording::{
         AlertEvaluator, AlertEvent, AlertEventKind, AlertMetric, AlertSeverity, AlertThresholds,
         MetricThreshold, RecordedSample, RecorderState, SessionRecorder,
@@ -373,6 +374,135 @@ impl Dashboard {
         })
         .detach();
         cx.notify();
+    }
+
+    fn bottleneck_report(&self, cx: &App) -> BottleneckReport {
+        let table = self.process_table.read(cx);
+        evaluate_bottleneck(self.stats.latest(), table.delegate().processes().source())
+    }
+
+    fn open_bottleneck_radar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let report = self.bottleneck_report(cx);
+        let points = [
+            ("CPU", report.scores.cpu),
+            ("Memory", report.scores.memory),
+            ("I/O", report.scores.io),
+            ("GPU", report.scores.gpu),
+        ];
+        window.open_dialog(cx, move |dialog, _, cx| {
+            dialog
+                .title("Resource Bottleneck Radar")
+                .width(px(560.))
+                .child(
+                    v_flex()
+                        .gap_4()
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .child(
+                                    v_flex()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xl()
+                                                .font_semibold()
+                                                .text_color(match report.severity {
+                                                    BottleneckSeverity::Severe => cx.theme().danger,
+                                                    BottleneckSeverity::Elevated => accent(),
+                                                    BottleneckSeverity::Healthy => {
+                                                        cx.theme().success
+                                                    }
+                                                })
+                                                .child(report.kind.label()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(report.severity.label()),
+                                        ),
+                                )
+                                .child(
+                                    v_flex()
+                                        .items_end()
+                                        .child(
+                                            div()
+                                                .text_lg()
+                                                .font_semibold()
+                                                .child(format!("{:.0}/100", report.score)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(format!(
+                                                    "{} confidence",
+                                                    report.confidence
+                                                )),
+                                        ),
+                                ),
+                        )
+                        .child(v_flex().gap_3().children(points.iter().map(
+                            |(label, score)| {
+                                v_flex()
+                                    .gap_1()
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .child(div().text_sm().font_medium().child(*label))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(format!("{score:.0}")),
+                                            ),
+                                    )
+                                    .child(
+                                        Progress::new()
+                                            .h_1()
+                                            .w_full()
+                                            .bg(accent())
+                                            .value(*score as f32),
+                                    )
+                            },
+                        )))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_medium()
+                                .child(report.summary.clone()),
+                        )
+                        .child(
+                            v_flex()
+                                .gap_2()
+                                .children(report.evidence.iter().enumerate().map(
+                                    |(index, evidence)| {
+                                        h_flex()
+                                            .items_start()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .w_4()
+                                                    .text_color(accent())
+                                                    .child(format!("{}.", index + 1)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .text_sm()
+                                                    .child(evidence.clone()),
+                                            )
+                                    },
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Scores combine Linux PSI stall time with utilization; throughput alone is never treated as proof of a bottleneck."),
+                        ),
+                )
+        });
     }
 
     fn open_process_columns_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1232,8 +1362,9 @@ impl Dashboard {
             )
     }
 
-    fn render_pressure_overview(&self, cx: &App) -> impl IntoElement {
+    fn render_pressure_overview(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let current = self.stats.latest();
+        let report = self.bottleneck_report(cx);
         let pressure_available = current.pressure.cpu.available
             || current.pressure.memory.available
             || current.pressure.io.available;
@@ -1268,11 +1399,31 @@ impl Dashboard {
                     .h_9()
                     .flex_none()
                     .px_3()
-                    .gap_2()
+                    .justify_between()
                     .border_b_1()
                     .border_color(cx.theme().border)
-                    .child(Icon::new(IconName::PanelBottomOpen).text_color(accent()))
-                    .child(div().font_medium().child("System Pressure")),
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(Icon::new(IconName::PanelBottomOpen).text_color(accent()))
+                            .child(div().font_medium().child("System Pressure")),
+                    )
+                    .child(
+                        Button::new("open-bottleneck-radar")
+                            .label(format!("Radar · {}", report.kind.label()))
+                            .xsmall()
+                            .ghost()
+                            .when(report.severity == BottleneckSeverity::Elevated, |button| {
+                                button.primary()
+                            })
+                            .when(report.severity == BottleneckSeverity::Severe, |button| {
+                                button.danger()
+                            })
+                            .tooltip("Explain the most likely current resource bottleneck")
+                            .on_click(cx.listener(|dashboard, _, window, cx| {
+                                dashboard.open_bottleneck_radar(window, cx);
+                            })),
+                    ),
             )
             .child(
                 v_flex()
