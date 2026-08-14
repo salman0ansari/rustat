@@ -5,6 +5,8 @@ Rustat (Rust + stat) is a real-time Linux system monitor built in Rust with
 [gpui-component](https://github.com/longbridge/gpui-component). It presents CPU,
 memory, and network history above a virtualized, sortable process table.
 
+![Rustat dashboard](docs/rustat-dashboard.png)
+
 ## Features
 
 - Overall and per-core CPU usage with a rolling 60-second chart
