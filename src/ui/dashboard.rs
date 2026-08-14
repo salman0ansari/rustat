@@ -183,37 +183,48 @@ impl Dashboard {
                 )
                 .child(div().h(px(92.)).w_full().child(chart))
                 .child(
-                    h_flex()
-                        .gap_1()
-                        .flex_wrap()
-                        .overflow_y_scrollbar()
-                        .children(current.per_core_percent.iter().enumerate().map(
-                            |(index, usage)| {
-                                v_flex()
-                                    .w(px(50.))
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(format!("C{}", index + 1)),
-                                    )
-                                    .child(
-                                        div()
-                                            .h(px(3.))
-                                            .w_full()
-                                            .rounded_full()
-                                            .bg(cx.theme().muted)
-                                            .child(
-                                                div()
-                                                    .h_full()
-                                                    .w(relative((*usage / 100.0).clamp(0.0, 1.0)))
-                                                    .rounded_full()
-                                                    .bg(accent()),
-                                            ),
-                                    )
-                            },
-                        )),
+                    v_flex().w_full().gap_y_1().overflow_y_scrollbar().children(
+                        current
+                            .per_core_percent
+                            .chunks(6)
+                            .enumerate()
+                            .map(|(row_index, row)| {
+                                h_flex()
+                                    .w_full()
+                                    .gap_2()
+                                    .children(row.iter().enumerate().map(
+                                        |(column_index, usage)| {
+                                            let core_index = row_index * 6 + column_index;
+                                            v_flex()
+                                                .flex_1()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child(format!("C{}", core_index + 1)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .h(px(3.))
+                                                        .w_full()
+                                                        .rounded_full()
+                                                        .bg(cx.theme().muted)
+                                                        .child(
+                                                            div()
+                                                                .h_full()
+                                                                .w(relative(
+                                                                    (*usage / 100.0)
+                                                                        .clamp(0.0, 1.0),
+                                                                ))
+                                                                .rounded_full()
+                                                                .bg(accent()),
+                                                        ),
+                                                )
+                                        },
+                                    ))
+                            }),
+                    ),
                 ),
         )
     }
