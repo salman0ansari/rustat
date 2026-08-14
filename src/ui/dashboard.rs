@@ -1,12 +1,17 @@
-use std::time::{Duration, Instant};
+use std::{
+    collections::VecDeque,
+    path::PathBuf,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 
 use gpui::{
-    App, AppContext as _, Context, Div, Entity, Hsla, IntoElement, ParentElement as _, Render,
-    Styled as _, Subscription, Window, div, linear_color_stop, linear_gradient,
-    prelude::FluentBuilder as _, px, relative, rgb,
+    App, AppContext as _, Context, Div, Entity, FocusHandle, Focusable as _, Hsla,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _, Subscription,
+    Window, div, linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, relative,
+    rgb,
 };
 use gpui_component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, TitleBar,
+    ActiveTheme as _, Icon, IconName, Root, Sizable as _, StyledExt as _, TitleBar, WindowExt as _,
     button::{Button, ButtonVariants as _},
     chart::AreaChart,
     h_flex,
@@ -19,16 +24,24 @@ use gpui_component::{
 use smol::Timer;
 
 use crate::{
+    FocusSearch, OpenAlerts, ToggleHistory, ToggleRecording,
+    recording::{
+        AlertEvaluator, AlertEvent, AlertEventKind, AlertMetric, AlertSeverity, AlertThresholds,
+        MetricThreshold, RecordedSample, RecorderState, SessionRecorder,
+    },
     state::{
-        HistorySample, PollUpdate, ProcessHistorySample, ProcessIdentity, ProcessSnapshot,
-        ProcessViewMode, SystemCollector, SystemStats, format_decimal_bytes, format_rate,
+        HistorySample, MetricSnapshot, PollUpdate, ProcessHistorySample, ProcessIdentity,
+        ProcessSnapshot, ProcessViewMode, SystemCollector, SystemStats, format_decimal_bytes,
+        format_rate,
     },
     ui::processes::ProcessTableDelegate,
 };
 
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
+const ALERT_EVENT_CAPACITY: usize = 100;
+const RECORDING_CAPACITY: usize = 86_400;
 const CARD_HEIGHT: f32 = 232.0;
-const SYSTEM_ROW_HEIGHT: f32 = 112.0;
+const SYSTEM_ROW_HEIGHT: f32 = 138.0;
 
 fn accent() -> Hsla {
     rgb(0xc96b35).into()
@@ -38,16 +51,31 @@ fn accent_light() -> Hsla {
     rgb(0xf0a06a).into()
 }
 
+fn accent_dark() -> Hsla {
+    rgb(0x94451f).into()
+}
+
 pub struct Dashboard {
+    focus_handle: FocusHandle,
     stats: SystemStats,
     process_table: Entity<TableState<ProcessTableDelegate>>,
     search_input: Entity<InputState>,
     selected_process: Option<ProcessIdentity>,
+    history_paused: bool,
+    alerts_enabled: bool,
+    alert_thresholds: AlertThresholds,
+    alert_evaluator: AlertEvaluator,
+    alert_events: VecDeque<AlertEvent>,
+    unread_alerts: usize,
+    recorder: SessionRecorder,
+    recording_feedback: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl Dashboard {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus_handle = cx.focus_handle();
+        focus_handle.focus(window);
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filter processes by name…"));
         let process_table = cx.new(|cx| {
@@ -103,10 +131,19 @@ impl Dashboard {
         .detach();
 
         Self {
+            focus_handle,
             stats: SystemStats::default(),
             process_table,
             search_input,
             selected_process: None,
+            history_paused: false,
+            alerts_enabled: true,
+            alert_thresholds: AlertThresholds::recommended(),
+            alert_evaluator: AlertEvaluator::default(),
+            alert_events: VecDeque::new(),
+            unread_alerts: 0,
+            recorder: SessionRecorder::new(RECORDING_CAPACITY),
+            recording_feedback: None,
             _subscriptions: subscriptions,
         }
     }
@@ -133,13 +170,34 @@ impl Dashboard {
     }
 
     fn apply_update(&mut self, update: PollUpdate, cx: &mut Context<Self>) {
-        self.stats.apply(update.metrics);
+        let recorded = recorded_sample(&update.metrics);
+        if self.alerts_enabled {
+            for event in self
+                .alert_evaluator
+                .evaluate(&self.alert_thresholds, &recorded)
+            {
+                if matches!(
+                    event.kind,
+                    AlertEventKind::Triggered | AlertEventKind::Escalated
+                ) {
+                    self.unread_alerts = self.unread_alerts.saturating_add(1);
+                }
+                if self.alert_events.len() == ALERT_EVENT_CAPACITY {
+                    self.alert_events.pop_front();
+                }
+                self.alert_events.push_back(event);
+            }
+        }
+        let _ = self.recorder.record(recorded);
+        self.stats
+            .apply_with_history(update.metrics, !self.history_paused);
         if let Some(processes) = update.processes {
             self.process_table.update(cx, |table, cx| {
-                table
-                    .delegate_mut()
-                    .processes_mut()
-                    .replace(processes, Instant::now());
+                table.delegate_mut().processes_mut().replace_with_history(
+                    processes,
+                    Instant::now(),
+                    !self.history_paused,
+                );
                 table.refresh(cx);
                 cx.notify();
             });
@@ -155,6 +213,270 @@ impl Dashboard {
             }
         }
         cx.notify();
+    }
+
+    fn start_recording(&mut self, cx: &mut Context<Self>) {
+        self.recorder.start();
+        self.recording_feedback = Some("Recording started.".to_owned());
+        cx.notify();
+    }
+
+    fn toggle_recording_pause(&mut self, cx: &mut Context<Self>) {
+        match self.recorder.state() {
+            RecorderState::Recording => {
+                let _ = self.recorder.pause();
+                self.recording_feedback = Some("Recording paused.".to_owned());
+            }
+            RecorderState::Paused => {
+                let _ = self.recorder.resume();
+                self.recording_feedback = Some("Recording resumed.".to_owned());
+            }
+            RecorderState::Stopped => return,
+        }
+        cx.notify();
+    }
+
+    fn stop_recording_and_export(&mut self, cx: &mut Context<Self>) {
+        if !self.recorder.stop() {
+            return;
+        }
+        let sample_count = self.recorder.samples().len();
+        let mut csv = Vec::new();
+        if let Err(error) = self.recorder.write_csv(&mut csv) {
+            self.recording_feedback = Some(format!("Could not prepare CSV: {error}"));
+            cx.notify();
+            return;
+        }
+
+        let timestamp = unix_timestamp_millis() / 1_000;
+        let suggested_name = format!("rustat-recording-{timestamp}.csv");
+        let directory = std::env::current_dir().unwrap_or_else(|_| PathBuf::new());
+        let save_dialog = cx.prompt_for_new_path(&directory, Some(&suggested_name));
+        cx.spawn(async move |this, cx| {
+            let path = match save_dialog.await {
+                Ok(Ok(Some(path))) => path,
+                Ok(Ok(None)) => {
+                    let _ = this.update(cx, |dashboard, cx| {
+                        dashboard.recording_feedback =
+                            Some("Recording stopped; CSV export was canceled.".to_owned());
+                        cx.notify();
+                    });
+                    return;
+                }
+                Ok(Err(error)) => {
+                    let _ = this.update(cx, |dashboard, cx| {
+                        dashboard.recording_feedback =
+                            Some(format!("Could not open the save dialog: {error}"));
+                        cx.notify();
+                    });
+                    return;
+                }
+                Err(error) => {
+                    let _ = this.update(cx, |dashboard, cx| {
+                        dashboard.recording_feedback =
+                            Some(format!("The save dialog closed unexpectedly: {error}"));
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let output_path = path.clone();
+            let result = cx
+                .background_spawn(async move { std::fs::write(&output_path, csv) })
+                .await;
+            let _ = this.update(cx, |dashboard, cx| {
+                dashboard.recording_feedback = Some(match result {
+                    Ok(()) => format!(
+                        "Saved {sample_count} samples to {}.",
+                        path.to_string_lossy()
+                    ),
+                    Err(error) => format!("Could not save recording: {error}"),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn open_alerts_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.unread_alerts = 0;
+        let dashboard = cx.entity().clone();
+        let enabled = self.alerts_enabled;
+        let threshold_rows = alert_threshold_rows(&self.alert_thresholds);
+        let event_rows = self
+            .alert_events
+            .iter()
+            .rev()
+            .take(20)
+            .map(format_alert_event)
+            .collect::<Vec<_>>();
+
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let toggle_dashboard = dashboard.clone();
+            let recommended_dashboard = dashboard.clone();
+            let sensitive_dashboard = dashboard.clone();
+            let clear_dashboard = dashboard.clone();
+            dialog
+                .title("Alerts")
+                .width(px(620.))
+                .child(
+                    div().max_h(px(560.)).overflow_y_scrollbar().child(
+                        v_flex()
+                            .p_1()
+                            .gap_5()
+                        .child(
+                            v_flex()
+                                .gap_2()
+                                .child(div().font_semibold().child("Alert profile"))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(
+                                            "Alerts are edge-triggered and use hysteresis, so sustained load does not create a notification every second.",
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .child(
+                                            Button::new("toggle-alerts")
+                                                .label(if enabled {
+                                                    "Disable alerts"
+                                                } else {
+                                                    "Enable alerts"
+                                                })
+                                                .small()
+                                                .when(enabled, |button| button.danger())
+                                                .on_click(move |_, _, cx| {
+                                                    toggle_dashboard.update(cx, |dashboard, cx| {
+                                                        dashboard.alerts_enabled =
+                                                            !dashboard.alerts_enabled;
+                                                        dashboard.alert_evaluator.reset();
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                        )
+                                        .child(
+                                            Button::new("recommended-alerts")
+                                                .label("Balanced")
+                                                .small()
+                                                .outline()
+                                                .on_click(move |_, _, cx| {
+                                                    recommended_dashboard.update(
+                                                        cx,
+                                                        |dashboard, cx| {
+                                                            dashboard.alerts_enabled = true;
+                                                            dashboard.alert_thresholds =
+                                                                AlertThresholds::recommended();
+                                                            dashboard.alert_evaluator.reset();
+                                                            cx.notify();
+                                                        },
+                                                    );
+                                                }),
+                                        )
+                                        .child(
+                                            Button::new("sensitive-alerts")
+                                                .label("Sensitive")
+                                                .small()
+                                                .outline()
+                                                .on_click(move |_, _, cx| {
+                                                    sensitive_dashboard.update(
+                                                        cx,
+                                                        |dashboard, cx| {
+                                                            dashboard.alerts_enabled = true;
+                                                            dashboard.alert_thresholds =
+                                                                AlertThresholds::sensitive();
+                                                            dashboard.alert_evaluator.reset();
+                                                            cx.notify();
+                                                        },
+                                                    );
+                                                }),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .gap_2()
+                                .child(div().font_semibold().child("Active thresholds"))
+                                .children(threshold_rows.clone().into_iter().map(|row| {
+                                    div()
+                                        .rounded_md()
+                                        .bg(cx.theme().muted.opacity(0.45))
+                                        .px_3()
+                                        .py_2()
+                                        .text_sm()
+                                        .child(row)
+                                })),
+                        )
+                        .child(
+                            v_flex()
+                                .gap_2()
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .child(div().font_semibold().child("Recent events"))
+                                        .child(
+                                            Button::new("clear-alert-events")
+                                                .label("Clear")
+                                                .small()
+                                                .ghost()
+                                                .on_click(move |_, _, cx| {
+                                                    clear_dashboard.update(cx, |dashboard, cx| {
+                                                        dashboard.alert_events.clear();
+                                                        dashboard.unread_alerts = 0;
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                        ),
+                                )
+                                .when(event_rows.is_empty(), |events| {
+                                    events.child(
+                                        div()
+                                            .rounded_md()
+                                            .border_1()
+                                            .border_color(cx.theme().border)
+                                            .p_3()
+                                            .text_sm()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("No alert transitions recorded yet."),
+                                    )
+                                })
+                                .children(event_rows.clone().into_iter().map(|row| {
+                                    div()
+                                        .border_b_1()
+                                        .border_color(cx.theme().border)
+                                        .py_2()
+                                        .text_sm()
+                                        .child(row)
+                                })),
+                        ),
+                    ),
+                )
+        });
+        cx.notify();
+    }
+
+    fn on_toggle_history(&mut self, _: &ToggleHistory, _: &mut Window, cx: &mut Context<Self>) {
+        self.history_paused = !self.history_paused;
+        cx.notify();
+    }
+
+    fn on_toggle_recording(&mut self, _: &ToggleRecording, _: &mut Window, cx: &mut Context<Self>) {
+        if self.recorder.state() == RecorderState::Stopped {
+            self.start_recording(cx);
+        } else {
+            self.stop_recording_and_export(cx);
+        }
+    }
+
+    fn on_focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_input.read(cx).focus_handle(cx).focus(window);
+    }
+
+    fn on_open_alerts(&mut self, _: &OpenAlerts, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_alerts_dialog(window, cx);
     }
 
     fn card_shell(&self, title: &'static str, icon: IconName, cx: &App) -> Div {
@@ -423,7 +745,7 @@ impl Dashboard {
             .find(|disk| disk.mount_point == "/")
             .or_else(|| current.disks.iter().max_by_key(|disk| disk.total_bytes));
 
-        h_flex()
+        v_flex()
             .h(px(SYSTEM_ROW_HEIGHT))
             .min_w(px(0.))
             .flex_1()
@@ -433,82 +755,53 @@ impl Dashboard {
             .border_color(cx.theme().border)
             .bg(cx.theme().secondary)
             .child(
-                v_flex()
-                    .h_full()
-                    .w(px(190.))
+                h_flex()
+                    .h_9()
                     .flex_none()
                     .px_3()
-                    .justify_center()
                     .gap_2()
-                    .border_r_1()
+                    .border_b_1()
                     .border_color(cx.theme().border)
+                    .child(Icon::new(IconName::GalleryVerticalEnd).text_color(accent()))
+                    .child(div().font_medium().child("Disk I/O & Storage"))
                     .child(
-                        h_flex()
-                            .gap_2()
-                            .child(Icon::new(IconName::GalleryVerticalEnd).text_color(accent()))
-                            .child(div().font_medium().child("Disk I/O"))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(format!("{} mounts", current.disks.len())),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_5()
-                            .child(
-                                v_flex()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child("READ"),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_semibold()
-                                            .text_color(accent())
-                                            .child(format_rate(current.disk_read_bytes_per_second)),
-                                    ),
-                            )
-                            .child(
-                                v_flex()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child("WRITE"),
-                                    )
-                                    .child(
-                                        div().font_semibold().text_color(accent_light()).child(
-                                            format_rate(current.disk_write_bytes_per_second),
-                                        ),
-                                    ),
-                            ),
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("{} mounts", current.disks.len())),
                     ),
             )
-            .child(div().h_full().flex_1().p_2().child(chart))
             .child(
                 v_flex()
-                    .h_full()
-                    .w(px(215.))
-                    .flex_none()
-                    .px_3()
-                    .justify_center()
-                    .gap_2()
-                    .border_l_1()
-                    .border_color(cx.theme().border)
+                    .flex_1()
+                    .p_2()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .gap_4()
+                            .child(div().text_sm().font_semibold().text_color(accent()).child(
+                                format!("R {}", format_rate(current.disk_read_bytes_per_second)),
+                            ))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(accent_light())
+                                    .child(format!(
+                                        "W {}",
+                                        format_rate(current.disk_write_bytes_per_second)
+                                    )),
+                            ),
+                    )
+                    .child(div().h(px(32.)).w_full().child(chart))
                     .when_some(primary, |panel, disk| {
                         panel
                             .child(
                                 h_flex()
                                     .justify_between()
-                                    .child(div().font_medium().child(format!(
-                                        "{} · {}",
-                                        disk.mount_point, disk.file_system
+                                    .child(div().text_xs().font_medium().truncate().child(format!(
+                                        "{} · {} · {}",
+                                        disk.mount_point, disk.file_system, disk.name
                                     )))
                                     .child(
                                         div()
@@ -519,21 +812,10 @@ impl Dashboard {
                             )
                             .child(
                                 Progress::new()
-                                    .h_2()
+                                    .h_1()
                                     .w_full()
                                     .bg(accent())
                                     .value(disk.used_percent()),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(format!(
-                                        "{} used of {} · {}",
-                                        format_decimal_bytes(disk.used_bytes() as f64),
-                                        format_decimal_bytes(disk.total_bytes as f64),
-                                        disk.name
-                                    )),
                             )
                     })
                     .when(primary.is_none(), |panel| {
@@ -558,8 +840,8 @@ impl Dashboard {
 
         v_flex()
             .h(px(SYSTEM_ROW_HEIGHT))
-            .w(px(330.))
-            .flex_none()
+            .min_w(px(0.))
+            .flex_1()
             .overflow_hidden()
             .rounded_lg()
             .border_1()
@@ -580,16 +862,16 @@ impl Dashboard {
                 h_flex()
                     .flex_1()
                     .px_3()
-                    .gap_4()
+                    .gap_2()
                     .child(
                         v_flex()
-                            .w(px(112.))
+                            .w(px(100.))
                             .gap_1()
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
-                                    .child("HOTTEST SENSOR"),
+                                    .child("HOTTEST"),
                             )
                             .when_some(hottest, |column, sensor| {
                                 column
@@ -656,6 +938,7 @@ impl Dashboard {
                                     .child(
                                         div()
                                             .text_xs()
+                                            .truncate()
                                             .text_color(cx.theme().muted_foreground)
                                             .child(format!(
                                                 "{utilization} · {temperature} · {vram}"
@@ -664,6 +947,7 @@ impl Dashboard {
                                     .child(
                                         div()
                                             .text_xs()
+                                            .truncate()
                                             .text_color(cx.theme().muted_foreground)
                                             .child(gpu.source),
                                     )
@@ -677,6 +961,129 @@ impl Dashboard {
                                 )
                             }),
                     ),
+            )
+    }
+
+    fn render_pressure_metric(
+        &self,
+        label: &'static str,
+        value: Option<f64>,
+        color: Hsla,
+        cx: &App,
+    ) -> impl IntoElement {
+        v_flex()
+            .flex_1()
+            .min_w(px(0.))
+            .gap_1()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(label),
+            )
+            .child(
+                div().text_sm().font_semibold().text_color(color).child(
+                    value
+                        .map(|value| format!("{value:.2}%"))
+                        .unwrap_or_else(|| "Unavailable".to_owned()),
+                ),
+            )
+    }
+
+    fn render_pressure_overview(&self, cx: &App) -> impl IntoElement {
+        let current = self.stats.latest();
+        let pressure_available = current.pressure.cpu.available
+            || current.pressure.memory.available
+            || current.pressure.io.available;
+        let history: Vec<HistorySample> = self.stats.history().iter().cloned().collect();
+        let chart = AreaChart::new(history)
+            .x(|sample| sample.sequence.to_string())
+            .y(|sample| sample.cpu_pressure_avg10)
+            .stroke(accent())
+            .fill(accent().opacity(0.12))
+            .natural()
+            .y(|sample| sample.memory_pressure_avg10)
+            .stroke(accent_light())
+            .fill(accent_light().opacity(0.06))
+            .natural()
+            .y(|sample| sample.io_pressure_avg10)
+            .stroke(accent_dark())
+            .fill(accent_dark().opacity(0.04))
+            .natural()
+            .tick_margin(8);
+
+        v_flex()
+            .h(px(SYSTEM_ROW_HEIGHT))
+            .min_w(px(0.))
+            .flex_1()
+            .overflow_hidden()
+            .rounded_lg()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().secondary)
+            .child(
+                h_flex()
+                    .h_9()
+                    .flex_none()
+                    .px_3()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(Icon::new(IconName::PanelBottomOpen).text_color(accent()))
+                    .child(div().font_medium().child("System Pressure"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("stalled time · avg10"),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .p_2()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .child(self.render_pressure_metric(
+                                "CPU",
+                                current.pressure.cpu.headline_avg10(),
+                                accent(),
+                                cx,
+                            ))
+                            .child(self.render_pressure_metric(
+                                "MEMORY",
+                                current.pressure.memory.headline_avg10(),
+                                accent_light(),
+                                cx,
+                            ))
+                            .child(self.render_pressure_metric(
+                                "I/O",
+                                current.pressure.io.headline_avg10(),
+                                accent_dark(),
+                                cx,
+                            )),
+                    )
+                    .when(pressure_available, |body| {
+                        body.child(div().h(px(50.)).w_full().child(chart))
+                    })
+                    .when(!pressure_available, |body| {
+                        body.child(
+                            div()
+                                .h(px(50.))
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("PSI unavailable on this kernel"),
+                        )
+                    }),
             )
     }
 
@@ -748,6 +1155,7 @@ impl Dashboard {
                             .icon(IconName::Close)
                             .ghost()
                             .small()
+                            .tooltip("Close process inspector")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.selected_process = None;
                                 cx.notify();
@@ -943,7 +1351,15 @@ impl Dashboard {
                                     } else {
                                         format!("{visible} of {total}")
                                     }),
-                            ),
+                            )
+                            .when(self.selected_process.is_none(), |header| {
+                                header.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("Select a row to inspect"),
+                                )
+                            }),
                     )
                     .child(
                         h_flex()
@@ -1017,6 +1433,8 @@ impl Dashboard {
                         })
                         .child(
                             div()
+                                .flex_1()
+                                .min_w(px(0.))
                                 .text_sm()
                                 .text_color(if feedback.is_error {
                                     cx.theme().danger
@@ -1030,6 +1448,7 @@ impl Dashboard {
                                 .icon(IconName::Close)
                                 .ghost()
                                 .small()
+                                .tooltip("Dismiss process feedback")
                                 .on_click(move |_, _, cx| {
                                     table_for_dismiss.update(cx, |table, cx| {
                                         table.delegate_mut().processes_mut().clear_feedback();
@@ -1071,25 +1490,251 @@ fn format_duration(seconds: u64) -> String {
     }
 }
 
+fn unix_timestamp_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .try_into()
+        .unwrap_or(u64::MAX)
+}
+
+fn recorded_sample(metrics: &MetricSnapshot) -> RecordedSample {
+    let primary_disk = metrics
+        .disks
+        .iter()
+        .find(|disk| disk.mount_point == "/")
+        .or_else(|| {
+            metrics
+                .disks
+                .iter()
+                .max_by(|left, right| left.used_percent().total_cmp(&right.used_percent()))
+        });
+    RecordedSample {
+        timestamp_millis: unix_timestamp_millis(),
+        sequence: metrics.sequence,
+        cpu_percent: f64::from(metrics.cpu_percent),
+        memory_used_bytes: metrics.memory_used,
+        memory_total_bytes: metrics.memory_total,
+        swap_used_bytes: metrics.swap_used,
+        swap_total_bytes: metrics.swap_total,
+        disk_used_percent: primary_disk.map(|disk| f64::from(disk.used_percent())),
+        download_bytes_per_second: metrics.download_bytes_per_second,
+        upload_bytes_per_second: metrics.upload_bytes_per_second,
+        disk_read_bytes_per_second: metrics.disk_read_bytes_per_second,
+        disk_write_bytes_per_second: metrics.disk_write_bytes_per_second,
+        hottest_temperature_celsius: metrics
+            .temperatures
+            .iter()
+            .map(|temperature| f64::from(temperature.celsius))
+            .max_by(f64::total_cmp),
+        psi_cpu_avg10: metrics.pressure.cpu.headline_avg10(),
+        psi_memory_avg10: metrics.pressure.memory.headline_avg10(),
+        psi_io_avg10: metrics.pressure.io.headline_avg10(),
+    }
+}
+
+fn threshold_text(metric: AlertMetric, threshold: MetricThreshold) -> String {
+    let warning = threshold
+        .warning_value()
+        .map(|value| format!("{value:.0}{}", metric.unit()))
+        .unwrap_or_else(|| "off".to_owned());
+    let critical = threshold
+        .critical_value()
+        .map(|value| format!("{value:.0}{}", metric.unit()))
+        .unwrap_or_else(|| "off".to_owned());
+    format!(
+        "{} · warning {warning} · critical {critical} · re-arm −{:.0}{}",
+        metric.label(),
+        threshold.hysteresis(),
+        metric.unit()
+    )
+}
+
+fn alert_threshold_rows(thresholds: &AlertThresholds) -> Vec<String> {
+    [
+        AlertMetric::CpuPercent,
+        AlertMetric::MemoryPercent,
+        AlertMetric::SwapPercent,
+        AlertMetric::DiskUsedPercent,
+        AlertMetric::HottestTemperature,
+        AlertMetric::PsiCpuAvg10,
+        AlertMetric::PsiMemoryAvg10,
+        AlertMetric::PsiIoAvg10,
+    ]
+    .into_iter()
+    .map(|metric| threshold_text(metric, thresholds.get(metric)))
+    .collect()
+}
+
+fn format_alert_event(event: &AlertEvent) -> String {
+    let action = match event.kind {
+        AlertEventKind::Triggered => "triggered",
+        AlertEventKind::Escalated => "escalated",
+        AlertEventKind::Deescalated => "de-escalated",
+        AlertEventKind::Recovered => "recovered",
+    };
+    let severity = match event.severity {
+        AlertSeverity::Warning => "warning",
+        AlertSeverity::Critical => "critical",
+    };
+    format!(
+        "{} {action} {severity} at {:.1}{} (threshold {:.1}{})",
+        event.metric.label(),
+        event.value,
+        event.metric.unit(),
+        event.threshold,
+        event.metric.unit()
+    )
+}
+
 impl Render for Dashboard {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let recorder_state = self.recorder.state();
+        // This gpui-component revision leaves modal layers to the application view.
+        // Mounting them here makes dialogs and sheets visible above dashboard content.
+        let sheet_layer = Root::render_sheet_layer(window, cx);
+        let dialog_layer = Root::render_dialog_layer(window, cx);
+        let recorded_seconds = self.recorder.samples().len() as u64;
+        let recording_tooltip = self.recording_feedback.clone().unwrap_or_else(|| {
+            format!(
+                "Record live metrics to CSV · retains {} samples · {} dropped",
+                self.recorder.capacity(),
+                self.recorder.dropped_samples()
+            )
+        });
         v_flex()
             .size_full()
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::on_toggle_history))
+            .on_action(cx.listener(Self::on_toggle_recording))
+            .on_action(cx.listener(Self::on_focus_search))
+            .on_action(cx.listener(Self::on_open_alerts))
             .overflow_hidden()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(
                 TitleBar::new().child(
                     h_flex()
+                        .w_full()
                         .h_full()
-                        .gap_2()
-                        .child(div().text_lg().font_semibold().child("Rustat"))
-                        .child(div().text_xs().text_color(accent()).child("LIVE"))
+                        .pr_2()
+                        .justify_between()
                         .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child("Rust + stats"),
+                            h_flex()
+                                .gap_2()
+                                .child(div().text_lg().font_semibold().child("Rustat"))
+                                .child(div().text_xs().text_color(accent()).child("LIVE"))
+                                .when(self.history_paused, |header| {
+                                    header.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(accent_light())
+                                            .child("HISTORY PAUSED"),
+                                    )
+                                })
+                                .when(recorder_state != RecorderState::Stopped, |header| {
+                                    header.child(
+                                        div().text_xs().text_color(cx.theme().danger).child(
+                                            match recorder_state {
+                                                RecorderState::Recording => format!(
+                                                    "● REC {}",
+                                                    format_duration(recorded_seconds)
+                                                ),
+                                                RecorderState::Paused => format!(
+                                                    "● REC PAUSED {}",
+                                                    format_duration(recorded_seconds)
+                                                ),
+                                                RecorderState::Stopped => String::new(),
+                                            },
+                                        ),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("Rust + stats"),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .child(
+                                    Button::new("toggle-history-pause")
+                                        .label(if self.history_paused {
+                                            "Resume"
+                                        } else {
+                                            "Pause"
+                                        })
+                                        .small()
+                                        .ghost()
+                                        .tooltip(if self.history_paused {
+                                            "Resume all rolling chart histories"
+                                        } else {
+                                            "Freeze chart history while live values keep updating"
+                                        })
+                                        .on_click(cx.listener(|dashboard, _, _, cx| {
+                                            dashboard.history_paused = !dashboard.history_paused;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("open-alerts")
+                                        .icon(IconName::Bell)
+                                        .label(if self.unread_alerts == 0 {
+                                            "Alerts".to_owned()
+                                        } else {
+                                            format!("Alerts ({})", self.unread_alerts)
+                                        })
+                                        .small()
+                                        .ghost()
+                                        .tooltip("Alert profiles, thresholds, and event history")
+                                        .on_click(cx.listener(|dashboard, _, window, cx| {
+                                            dashboard.open_alerts_dialog(window, cx);
+                                        })),
+                                )
+                                .when(recorder_state == RecorderState::Stopped, |controls| {
+                                    controls.child(
+                                        Button::new("start-recording")
+                                            .label("Record")
+                                            .small()
+                                            .ghost()
+                                            .tooltip(recording_tooltip.clone())
+                                            .on_click(cx.listener(|dashboard, _, _, cx| {
+                                                dashboard.start_recording(cx);
+                                            })),
+                                    )
+                                })
+                                .when(recorder_state != RecorderState::Stopped, |controls| {
+                                    controls
+                                        .child(
+                                            Button::new("pause-recording")
+                                                .label(if recorder_state == RecorderState::Paused {
+                                                    "Resume rec"
+                                                } else {
+                                                    "Pause rec"
+                                                })
+                                                .small()
+                                                .ghost()
+                                                .tooltip("Pause or resume CSV sample capture")
+                                                .on_click(cx.listener(|dashboard, _, _, cx| {
+                                                    dashboard.toggle_recording_pause(cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("stop-recording")
+                                                .label("Stop & save")
+                                                .small()
+                                                .danger()
+                                                .tooltip(
+                                                    "Stop recording and choose a CSV destination",
+                                                )
+                                                .on_click(cx.listener(|dashboard, _, _, cx| {
+                                                    dashboard.stop_recording_and_export(cx);
+                                                })),
+                                        )
+                                }),
                         ),
                 ),
             )
@@ -1112,9 +1757,12 @@ impl Render for Dashboard {
                             .w_full()
                             .gap_4()
                             .child(self.render_disk_overview(cx))
+                            .child(self.render_pressure_overview(cx))
                             .child(self.render_hardware_overview(cx)),
                     )
                     .child(self.render_processes(cx)),
             )
+            .children(sheet_layer)
+            .children(dialog_layer)
     }
 }

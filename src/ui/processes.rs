@@ -33,16 +33,21 @@ impl ProcessTableDelegate {
         Self {
             processes: ProcessList::default(),
             columns: vec![
-                Column::new("pid", "PID").width(76.).sortable(),
+                Column::new("pid", "PID").width(76.).sortable().text_right(),
                 Column::new("name", "Name").width(320.).sortable(),
                 Column::new("cpu", "CPU % / core")
                     .width(114.)
                     .sortable()
+                    .text_right()
                     .sort(ColumnSort::Descending),
-                Column::new("memory", "RAM (MB)").width(112.).sortable(),
-                Column::new("status", "Status").width(130.).sortable(),
-                Column::new("action", "")
+                Column::new("memory", "RAM (MB)")
                     .width(112.)
+                    .sortable()
+                    .text_right(),
+                Column::new("status", "Status").width(130.).sortable(),
+                Column::new("action", "Action")
+                    .width(112.)
+                    .text_right()
                     .resizable(false)
                     .movable(false),
             ],
@@ -141,6 +146,30 @@ impl TableDelegate for ProcessTableDelegate {
 
     fn rows_count(&self, _: &App) -> usize {
         self.processes.visible().len()
+    }
+
+    fn loading(&self, _: &App) -> bool {
+        !self.processes.has_loaded()
+    }
+
+    fn render_empty(
+        &mut self,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let message = if self.processes.query().is_empty() {
+            "No processes available".to_owned()
+        } else {
+            format!("No processes match ‘{}’", self.processes.query())
+        };
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .child(message)
     }
 
     fn column(&self, col_ix: usize, _: &App) -> &Column {

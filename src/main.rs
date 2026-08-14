@@ -1,6 +1,8 @@
 #![cfg_attr(not(target_os = "linux"), allow(unused))]
 
 mod hardware;
+mod psi;
+mod recording;
 mod state;
 mod ui;
 
@@ -15,7 +17,16 @@ use gpui_component::{Root, Theme, ThemeMode, TitleBar};
 
 use ui::dashboard::Dashboard;
 
-actions!(rustat, [Quit]);
+actions!(
+    rustat,
+    [
+        Quit,
+        ToggleHistory,
+        ToggleRecording,
+        FocusSearch,
+        OpenAlerts
+    ]
+);
 
 fn main() {
     let app = Application::new().with_assets(gpui_component_assets::Assets);
@@ -28,6 +39,7 @@ fn main() {
         theme.background = rgb(0x11100f).into();
         theme.secondary = rgb(0x191715).into();
         theme.muted = rgb(0x292521).into();
+        theme.muted_foreground = rgb(0x938b84).into();
         theme.border = rgb(0x39332e).into();
         theme.input = rgb(0x201d1a).into();
         theme.table = rgb(0x191715).into();
@@ -40,7 +52,13 @@ fn main() {
         theme.ring = accent;
         theme.selection = accent.opacity(0.25);
 
-        cx.bind_keys([KeyBinding::new("alt-f4", Quit, None)]);
+        cx.bind_keys([
+            KeyBinding::new("alt-f4", Quit, None),
+            KeyBinding::new("ctrl-space", ToggleHistory, None),
+            KeyBinding::new("ctrl-r", ToggleRecording, None),
+            KeyBinding::new("ctrl-f", FocusSearch, None),
+            KeyBinding::new("ctrl-shift-a", OpenAlerts, None),
+        ]);
         cx.on_action(|_: &Quit, cx: &mut App| cx.quit());
 
         let window_options = WindowOptions {

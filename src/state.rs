@@ -12,6 +12,7 @@ use sysinfo::{
 };
 
 use crate::hardware::{GpuSnapshot, collect_gpus};
+use crate::psi::{PsiCollector, PsiSnapshot};
 
 pub const HISTORY_CAPACITY: usize = 60;
 pub const FORCE_KILL_GRACE: Duration = Duration::from_secs(3);
@@ -32,6 +33,7 @@ pub struct MetricSnapshot {
     pub disks: Vec<DiskSnapshot>,
     pub temperatures: Vec<TemperatureSnapshot>,
     pub gpus: Vec<GpuSnapshot>,
+    pub pressure: PsiSnapshot,
 }
 
 impl MetricSnapshot {
@@ -52,6 +54,9 @@ pub struct HistorySample {
     pub upload_bytes_per_second: f64,
     pub disk_read_bytes_per_second: f64,
     pub disk_write_bytes_per_second: f64,
+    pub cpu_pressure_avg10: f64,
+    pub memory_pressure_avg10: f64,
+    pub io_pressure_avg10: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -129,7 +134,16 @@ pub struct SystemStats {
 }
 
 impl SystemStats {
+    #[cfg(test)]
     pub fn apply(&mut self, metrics: MetricSnapshot) {
+        self.apply_with_history(metrics, true);
+    }
+
+    pub fn apply_with_history(&mut self, metrics: MetricSnapshot, capture_history: bool) {
+        if !capture_history {
+            self.latest = metrics;
+            return;
+        }
         if self.history.len() == HISTORY_CAPACITY {
             self.history.pop_front();
         }
@@ -140,6 +154,9 @@ impl SystemStats {
             upload_bytes_per_second: metrics.upload_bytes_per_second,
             disk_read_bytes_per_second: metrics.disk_read_bytes_per_second,
             disk_write_bytes_per_second: metrics.disk_write_bytes_per_second,
+            cpu_pressure_avg10: metrics.pressure.cpu.headline_avg10().unwrap_or(0.0),
+            memory_pressure_avg10: metrics.pressure.memory.headline_avg10().unwrap_or(0.0),
+            io_pressure_avg10: metrics.pressure.io.headline_avg10().unwrap_or(0.0),
         });
         self.latest = metrics;
     }
@@ -160,6 +177,7 @@ pub struct SystemCollector {
     disks: Disks,
     components: Components,
     gpus: Vec<GpuSnapshot>,
+    pressure: PsiCollector,
     users: Users,
     sequence: u64,
     last_sample: Instant,
@@ -181,6 +199,7 @@ impl SystemCollector {
             disks,
             components,
             gpus: Vec::new(),
+            pressure: PsiCollector::new(),
             users: Users::new_with_refreshed_list(),
             sequence: 0,
             last_sample: now,
@@ -280,6 +299,7 @@ impl SystemCollector {
                 })
             })
             .collect();
+        let pressure = self.pressure.collect();
 
         PollUpdate {
             metrics: MetricSnapshot {
@@ -302,6 +322,7 @@ impl SystemCollector {
                 disks,
                 temperatures,
                 gpus: self.gpus.clone(),
+                pressure,
             },
             processes,
         }
@@ -398,6 +419,7 @@ pub struct ProcessList {
     refresh_sequence: u64,
     feedback: Option<InlineFeedback>,
     own_pid: u32,
+    has_loaded: bool,
 }
 
 impl Default for ProcessList {
@@ -420,22 +442,36 @@ impl ProcessList {
             refresh_sequence: 0,
             feedback: None,
             own_pid,
+            has_loaded: false,
         }
     }
 
+    #[cfg(test)]
     pub fn replace(&mut self, processes: Vec<ProcessSnapshot>, now: Instant) {
+        self.replace_with_history(processes, now, true);
+    }
+
+    pub fn replace_with_history(
+        &mut self,
+        processes: Vec<ProcessSnapshot>,
+        now: Instant,
+        capture_history: bool,
+    ) {
         self.source = processes;
-        self.refresh_sequence += 1;
-        for process in &self.source {
-            let history = self.history.entry(process.identity).or_default();
-            if history.len() == HISTORY_CAPACITY {
-                history.pop_front();
+        self.has_loaded = true;
+        if capture_history {
+            self.refresh_sequence += 1;
+            for process in &self.source {
+                let history = self.history.entry(process.identity).or_default();
+                if history.len() == HISTORY_CAPACITY {
+                    history.pop_front();
+                }
+                history.push_back(ProcessHistorySample {
+                    sequence: self.refresh_sequence,
+                    cpu_percent: f64::from(process.cpu_percent),
+                    memory_bytes: process.memory_bytes as f64,
+                });
             }
-            history.push_back(ProcessHistorySample {
-                sequence: self.refresh_sequence,
-                cpu_percent: f64::from(process.cpu_percent),
-                memory_bytes: process.memory_bytes as f64,
-            });
         }
         self.history.retain(|identity, _| {
             self.source
@@ -497,6 +533,14 @@ impl ProcessList {
 
     pub fn total_count(&self) -> usize {
         self.source.len()
+    }
+
+    pub fn query(&self) -> &str {
+        &self.query
+    }
+
+    pub fn has_loaded(&self) -> bool {
+        self.has_loaded
     }
 
     pub fn own_pid(&self) -> u32 {
@@ -889,6 +933,28 @@ mod tests {
     }
 
     #[test]
+    fn paused_history_keeps_live_values_without_appending() {
+        let mut stats = SystemStats::default();
+        stats.apply(MetricSnapshot {
+            sequence: 1,
+            cpu_percent: 10.0,
+            ..MetricSnapshot::default()
+        });
+        stats.apply_with_history(
+            MetricSnapshot {
+                sequence: 2,
+                cpu_percent: 80.0,
+                ..MetricSnapshot::default()
+            },
+            false,
+        );
+
+        assert_eq!(stats.latest().cpu_percent, 80.0);
+        assert_eq!(stats.history().len(), 1);
+        assert_eq!(stats.history().back().unwrap().sequence, 1);
+    }
+
+    #[test]
     fn percentages_and_rates_handle_empty_or_invalid_inputs() {
         assert_eq!(percent(50, 0), 0.0);
         assert_eq!(percent(75, 100), 75.0);
@@ -958,6 +1024,27 @@ mod tests {
         list.replace(Vec::new(), Instant::now());
         assert!(list.history(identity).is_none());
         assert!(list.process(identity).is_none());
+    }
+
+    #[test]
+    fn paused_process_history_still_refreshes_live_rows() {
+        let mut list = ProcessList::new(999);
+        list.replace(
+            vec![process(7, "worker", 10.0, 100, "Running")],
+            Instant::now(),
+        );
+        list.replace_with_history(
+            vec![process(7, "worker", 90.0, 900, "Running")],
+            Instant::now(),
+            false,
+        );
+        let identity = ProcessIdentity {
+            pid: 7,
+            start_time: 7,
+        };
+        assert_eq!(list.process(identity).unwrap().cpu_percent, 90.0);
+        assert_eq!(list.history(identity).unwrap().len(), 1);
+        assert_eq!(list.history(identity).unwrap()[0].cpu_percent, 10.0);
     }
 
     #[test]
