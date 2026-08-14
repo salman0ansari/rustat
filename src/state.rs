@@ -498,7 +498,11 @@ pub fn memory_megabytes(bytes: u64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::{
+        net::{Ipv4Addr, Ipv6Addr},
+        process::{Child, Command},
+        thread,
+    };
 
     fn process(pid: u32, name: &str, cpu: f32, memory: u64, status: &str) -> ProcessSnapshot {
         ProcessSnapshot {
@@ -510,6 +514,20 @@ mod tests {
             cpu_percent: cpu,
             memory_bytes: memory,
             status: status.to_owned(),
+        }
+    }
+
+    fn child_identity(child: &Child) -> ProcessIdentity {
+        let pid = Pid::from_u32(child.id());
+        let mut system = System::new();
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[pid]),
+            true,
+            ProcessRefreshKind::nothing().without_tasks(),
+        );
+        ProcessIdentity {
+            pid: child.id(),
+            start_time: system.process(pid).unwrap().start_time(),
         }
     }
 
@@ -688,6 +706,35 @@ mod tests {
             interpret_signal_result(12, Some(false)),
             Err(ProcessSignalError::PermissionOrExited(12))
         );
+    }
+
+    #[test]
+    fn real_signals_only_target_the_selected_disposable_child() {
+        let mut graceful = Command::new("sleep").arg("30").spawn().unwrap();
+        let graceful_identity = child_identity(&graceful);
+        assert_eq!(
+            signal_process(graceful_identity, Signal::Term),
+            Ok(SignalOutcome::Sent)
+        );
+        assert!(!graceful.wait().unwrap().success());
+
+        let mut stubborn = Command::new("sh")
+            .args(["-c", "trap '' TERM; exec sleep 30"])
+            .spawn()
+            .unwrap();
+        thread::sleep(Duration::from_millis(100));
+        let stubborn_identity = child_identity(&stubborn);
+        assert_eq!(
+            signal_process(stubborn_identity, Signal::Term),
+            Ok(SignalOutcome::Sent)
+        );
+        thread::sleep(Duration::from_millis(100));
+        assert!(stubborn.try_wait().unwrap().is_none());
+        assert_eq!(
+            signal_process(stubborn_identity, Signal::Kill),
+            Ok(SignalOutcome::Sent)
+        );
+        assert!(!stubborn.wait().unwrap().success());
     }
 
     #[test]
