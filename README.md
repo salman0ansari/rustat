@@ -50,6 +50,14 @@ cargo run --locked
 ```
 
 The initial GPUI build is substantial. Subsequent builds are incremental.
+`target/debug/rustat` is a development executable; build the size-optimized,
+stripped distribution binary with:
+
+```bash
+cargo build --release --locked
+```
+
+The deployable executable is then available at `target/release/rustat`.
 
 ## Architecture
 
