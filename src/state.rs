@@ -1,0 +1,622 @@
+use std::{
+    collections::{HashMap, VecDeque},
+    fmt,
+    net::IpAddr,
+    time::{Duration, Instant},
+};
+
+use sysinfo::{
+    Networks, Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, Signal, System,
+};
+
+pub const HISTORY_CAPACITY: usize = 60;
+pub const FORCE_KILL_GRACE: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Debug, Default)]
+pub struct MetricSnapshot {
+    pub sequence: u64,
+    pub cpu_percent: f32,
+    pub per_core_percent: Vec<f32>,
+    pub memory_used: u64,
+    pub memory_total: u64,
+    pub download_bytes_per_second: f64,
+    pub upload_bytes_per_second: f64,
+}
+
+impl MetricSnapshot {
+    pub fn memory_percent(&self) -> f32 {
+        percent(self.memory_used, self.memory_total)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct HistorySample {
+    pub sequence: u64,
+    pub cpu_percent: f64,
+    pub download_bytes_per_second: f64,
+    pub upload_bytes_per_second: f64,
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub struct ProcessIdentity {
+    pub pid: u32,
+    pub start_time: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProcessSnapshot {
+    pub identity: ProcessIdentity,
+    pub name: String,
+    pub cpu_percent: f32,
+    pub memory_bytes: u64,
+    pub status: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct PollUpdate {
+    pub metrics: MetricSnapshot,
+    pub processes: Option<Vec<ProcessSnapshot>>,
+}
+
+#[derive(Debug, Default)]
+pub struct SystemStats {
+    latest: MetricSnapshot,
+    history: VecDeque<HistorySample>,
+}
+
+impl SystemStats {
+    pub fn apply(&mut self, metrics: MetricSnapshot) {
+        if self.history.len() == HISTORY_CAPACITY {
+            self.history.pop_front();
+        }
+        self.history.push_back(HistorySample {
+            sequence: metrics.sequence,
+            cpu_percent: f64::from(metrics.cpu_percent),
+            download_bytes_per_second: metrics.download_bytes_per_second,
+            upload_bytes_per_second: metrics.upload_bytes_per_second,
+        });
+        self.latest = metrics;
+    }
+
+    pub fn latest(&self) -> &MetricSnapshot {
+        &self.latest
+    }
+
+    pub fn history(&self) -> &VecDeque<HistorySample> {
+        &self.history
+    }
+}
+
+/// Owns sysinfo's mutable samplers and is intended to live on GPUI's background executor.
+pub struct SystemCollector {
+    system: System,
+    networks: Networks,
+    sequence: u64,
+    last_sample: Instant,
+}
+
+impl SystemCollector {
+    pub fn new() -> Self {
+        let mut system = System::new_all();
+        system.refresh_cpu_usage();
+        let mut networks = Networks::new_with_refreshed_list();
+        networks.refresh(true);
+        Self {
+            system,
+            networks,
+            sequence: 0,
+            last_sample: Instant::now(),
+        }
+    }
+
+    pub fn poll(&mut self) -> PollUpdate {
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.last_sample).as_secs_f64();
+        self.last_sample = now;
+
+        self.system.refresh_cpu_usage();
+        self.system.refresh_memory();
+        self.networks.refresh(true);
+
+        self.sequence += 1;
+        let processes = if self.sequence == 1 || self.sequence.is_multiple_of(2) {
+            self.system.refresh_processes_specifics(
+                ProcessesToUpdate::All,
+                true,
+                ProcessRefreshKind::nothing()
+                    .with_cpu()
+                    .with_memory()
+                    .without_tasks(),
+            );
+            Some(self.collect_processes())
+        } else {
+            None
+        };
+
+        let (received, transmitted) = self
+            .networks
+            .iter()
+            .filter(|(name, data)| {
+                is_non_loopback_interface(
+                    name,
+                    &data
+                        .ip_networks()
+                        .iter()
+                        .map(|ip| ip.addr)
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .fold((0_u64, 0_u64), |(received, transmitted), (_, data)| {
+                (
+                    received.saturating_add(data.received()),
+                    transmitted.saturating_add(data.transmitted()),
+                )
+            });
+
+        PollUpdate {
+            metrics: MetricSnapshot {
+                sequence: self.sequence,
+                cpu_percent: self.system.global_cpu_usage(),
+                per_core_percent: self
+                    .system
+                    .cpus()
+                    .iter()
+                    .map(|cpu| cpu.cpu_usage())
+                    .collect(),
+                memory_used: self.system.used_memory(),
+                memory_total: self.system.total_memory(),
+                download_bytes_per_second: rate_per_second(received, elapsed),
+                upload_bytes_per_second: rate_per_second(transmitted, elapsed),
+            },
+            processes,
+        }
+    }
+
+    fn collect_processes(&self) -> Vec<ProcessSnapshot> {
+        self.system
+            .processes()
+            .iter()
+            .map(|(pid, process)| ProcessSnapshot {
+                identity: ProcessIdentity {
+                    pid: pid.as_u32(),
+                    start_time: process.start_time(),
+                },
+                name: process.name().to_string_lossy().into_owned(),
+                cpu_percent: process.cpu_usage(),
+                memory_bytes: process.memory(),
+                status: format_process_status(process.status()).to_owned(),
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SortColumn {
+    Pid,
+    Name,
+    #[default]
+    Cpu,
+    Memory,
+    Status,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SortDirection {
+    Ascending,
+    #[default]
+    Descending,
+}
+
+#[derive(Clone, Debug)]
+pub struct InlineFeedback {
+    pub message: String,
+    pub is_error: bool,
+}
+
+#[derive(Debug)]
+pub struct ProcessList {
+    source: Vec<ProcessSnapshot>,
+    visible: Vec<ProcessSnapshot>,
+    query: String,
+    sort_column: SortColumn,
+    sort_direction: SortDirection,
+    pending_termination: HashMap<ProcessIdentity, Instant>,
+    feedback: Option<InlineFeedback>,
+    own_pid: u32,
+}
+
+impl Default for ProcessList {
+    fn default() -> Self {
+        Self::new(std::process::id())
+    }
+}
+
+impl ProcessList {
+    pub fn new(own_pid: u32) -> Self {
+        Self {
+            source: Vec::new(),
+            visible: Vec::new(),
+            query: String::new(),
+            sort_column: SortColumn::Cpu,
+            sort_direction: SortDirection::Descending,
+            pending_termination: HashMap::new(),
+            feedback: None,
+            own_pid,
+        }
+    }
+
+    pub fn replace(&mut self, processes: Vec<ProcessSnapshot>, now: Instant) {
+        self.source = processes;
+        self.pending_termination.retain(|identity, _| {
+            self.source
+                .iter()
+                .any(|process| process.identity == *identity)
+        });
+        self.rebuild_visible();
+
+        if self
+            .pending_termination
+            .values()
+            .any(|requested| now.saturating_duration_since(*requested) >= FORCE_KILL_GRACE)
+        {
+            self.feedback = Some(InlineFeedback {
+                message: "A process ignored SIGTERM. Force Kill is now available.".to_owned(),
+                is_error: false,
+            });
+        }
+    }
+
+    pub fn set_query(&mut self, query: impl Into<String>) {
+        self.query = query.into().trim().to_lowercase();
+        self.rebuild_visible();
+    }
+
+    pub fn set_sort(&mut self, column: SortColumn, direction: SortDirection) {
+        self.sort_column = column;
+        self.sort_direction = direction;
+        self.rebuild_visible();
+    }
+
+    pub fn visible(&self) -> &[ProcessSnapshot] {
+        &self.visible
+    }
+
+    pub fn total_count(&self) -> usize {
+        self.source.len()
+    }
+
+    pub fn own_pid(&self) -> u32 {
+        self.own_pid
+    }
+
+    pub fn mark_termination_requested(&mut self, identity: ProcessIdentity, now: Instant) {
+        self.pending_termination.insert(identity, now);
+        self.feedback = Some(InlineFeedback {
+            message: format!("SIGTERM sent to PID {}.", identity.pid),
+            is_error: false,
+        });
+    }
+
+    pub fn mark_force_kill_sent(&mut self, identity: ProcessIdentity) {
+        self.pending_termination.remove(&identity);
+        self.feedback = Some(InlineFeedback {
+            message: format!("SIGKILL sent to PID {}.", identity.pid),
+            is_error: false,
+        });
+    }
+
+    pub fn mark_error(&mut self, error: impl Into<String>) {
+        self.feedback = Some(InlineFeedback {
+            message: error.into(),
+            is_error: true,
+        });
+    }
+
+    pub fn clear_feedback(&mut self) {
+        self.feedback = None;
+    }
+
+    pub fn feedback(&self) -> Option<&InlineFeedback> {
+        self.feedback.as_ref()
+    }
+
+    pub fn is_pending(&self, identity: ProcessIdentity) -> bool {
+        self.pending_termination.contains_key(&identity)
+    }
+
+    pub fn force_available(&self, identity: ProcessIdentity, now: Instant) -> bool {
+        self.pending_termination
+            .get(&identity)
+            .is_some_and(|requested| now.saturating_duration_since(*requested) >= FORCE_KILL_GRACE)
+    }
+
+    fn rebuild_visible(&mut self) {
+        self.visible = self
+            .source
+            .iter()
+            .filter(|process| {
+                self.query.is_empty() || process.name.to_lowercase().contains(&self.query)
+            })
+            .cloned()
+            .collect();
+
+        let column = self.sort_column;
+        let direction = self.sort_direction;
+        self.visible.sort_by(|left, right| {
+            let primary = match column {
+                SortColumn::Pid => left.identity.pid.cmp(&right.identity.pid),
+                SortColumn::Name => left.name.to_lowercase().cmp(&right.name.to_lowercase()),
+                SortColumn::Cpu => left.cpu_percent.total_cmp(&right.cpu_percent),
+                SortColumn::Memory => left.memory_bytes.cmp(&right.memory_bytes),
+                SortColumn::Status => left.status.cmp(&right.status),
+            };
+            let primary = match direction {
+                SortDirection::Ascending => primary,
+                SortDirection::Descending => primary.reverse(),
+            };
+            primary.then_with(|| left.identity.pid.cmp(&right.identity.pid))
+        });
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignalOutcome {
+    Sent,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProcessSignalError {
+    Missing(u32),
+    ReusedPid(u32),
+    Unsupported,
+    PermissionOrExited(u32),
+}
+
+impl fmt::Display for ProcessSignalError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing(pid) => write!(f, "PID {pid} no longer exists."),
+            Self::ReusedPid(pid) => write!(
+                f,
+                "PID {pid} now belongs to a different process; no signal was sent."
+            ),
+            Self::Unsupported => f.write_str("The requested signal is not supported."),
+            Self::PermissionOrExited(pid) => write!(
+                f,
+                "Could not signal PID {pid}. It may have exited or require elevated permissions."
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ProcessSignalError {}
+
+pub fn signal_process(
+    identity: ProcessIdentity,
+    signal: Signal,
+) -> Result<SignalOutcome, ProcessSignalError> {
+    let pid = Pid::from_u32(identity.pid);
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::nothing().without_tasks(),
+    );
+    let process = system
+        .process(pid)
+        .ok_or(ProcessSignalError::Missing(identity.pid))?;
+    if process.start_time() != identity.start_time {
+        return Err(ProcessSignalError::ReusedPid(identity.pid));
+    }
+    match process.kill_with(signal) {
+        None => Err(ProcessSignalError::Unsupported),
+        Some(false) => Err(ProcessSignalError::PermissionOrExited(identity.pid)),
+        Some(true) => Ok(SignalOutcome::Sent),
+    }
+}
+
+pub fn percent(used: u64, total: u64) -> f32 {
+    if total == 0 {
+        0.0
+    } else {
+        ((used as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32
+    }
+}
+
+pub fn rate_per_second(bytes: u64, elapsed_seconds: f64) -> f64 {
+    if !elapsed_seconds.is_finite() || elapsed_seconds <= f64::EPSILON {
+        0.0
+    } else {
+        bytes as f64 / elapsed_seconds
+    }
+}
+
+pub fn is_non_loopback_interface(name: &str, addresses: &[IpAddr]) -> bool {
+    if name == "lo" || name.starts_with("lo:") {
+        return false;
+    }
+    addresses.is_empty() || addresses.iter().any(|address| !address.is_loopback())
+}
+
+pub fn format_process_status(status: ProcessStatus) -> &'static str {
+    match status {
+        ProcessStatus::Idle => "Idle",
+        ProcessStatus::Run => "Running",
+        ProcessStatus::Sleep => "Sleeping",
+        ProcessStatus::Stop => "Stopped",
+        ProcessStatus::Zombie => "Zombie",
+        ProcessStatus::Tracing => "Tracing",
+        ProcessStatus::Dead => "Dead",
+        ProcessStatus::Wakekill => "Wakekill",
+        ProcessStatus::Waking => "Waking",
+        ProcessStatus::Parked => "Parked",
+        ProcessStatus::LockBlocked => "Lock blocked",
+        ProcessStatus::UninterruptibleDiskSleep => "Disk sleep",
+        ProcessStatus::Suspended => "Suspended",
+        ProcessStatus::Unknown(_) => "Unknown",
+    }
+}
+
+pub fn format_decimal_bytes(bytes: f64) -> String {
+    const KB: f64 = 1_000.0;
+    const MB: f64 = 1_000_000.0;
+    const GB: f64 = 1_000_000_000.0;
+    if bytes >= GB {
+        format!("{:.1} GB", bytes / GB)
+    } else if bytes >= MB {
+        format!("{:.1} MB", bytes / MB)
+    } else if bytes >= KB {
+        format!("{:.1} kB", bytes / KB)
+    } else {
+        format!("{bytes:.0} B")
+    }
+}
+
+pub fn format_rate(bytes_per_second: f64) -> String {
+    format!("{}/s", format_decimal_bytes(bytes_per_second.max(0.0)))
+}
+
+pub fn memory_megabytes(bytes: u64) -> f64 {
+    bytes as f64 / 1_000_000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    fn process(pid: u32, name: &str, cpu: f32, memory: u64, status: &str) -> ProcessSnapshot {
+        ProcessSnapshot {
+            identity: ProcessIdentity {
+                pid,
+                start_time: u64::from(pid),
+            },
+            name: name.to_owned(),
+            cpu_percent: cpu,
+            memory_bytes: memory,
+            status: status.to_owned(),
+        }
+    }
+
+    #[test]
+    fn history_is_bounded_to_sixty_samples() {
+        let mut stats = SystemStats::default();
+        for sequence in 0..65 {
+            stats.apply(MetricSnapshot {
+                sequence,
+                ..MetricSnapshot::default()
+            });
+        }
+        assert_eq!(stats.history().len(), HISTORY_CAPACITY);
+        assert_eq!(stats.history().front().unwrap().sequence, 5);
+        assert_eq!(stats.history().back().unwrap().sequence, 64);
+    }
+
+    #[test]
+    fn percentages_and_rates_handle_empty_or_invalid_inputs() {
+        assert_eq!(percent(50, 0), 0.0);
+        assert_eq!(percent(75, 100), 75.0);
+        assert_eq!(rate_per_second(1_000, 2.0), 500.0);
+        assert_eq!(rate_per_second(1_000, 0.0), 0.0);
+        assert_eq!(rate_per_second(1_000, f64::NAN), 0.0);
+    }
+
+    #[test]
+    fn interface_filter_excludes_loopback() {
+        assert!(!is_non_loopback_interface(
+            "lo",
+            &[IpAddr::V4(Ipv4Addr::LOCALHOST)]
+        ));
+        assert!(!is_non_loopback_interface(
+            "loopback0",
+            &[IpAddr::V6(Ipv6Addr::LOCALHOST)]
+        ));
+        assert!(is_non_loopback_interface(
+            "eth0",
+            &[IpAddr::V4(Ipv4Addr::new(192, 168, 1, 4))]
+        ));
+        assert!(is_non_loopback_interface("wg0", &[]));
+    }
+
+    #[test]
+    fn process_filter_is_case_insensitive() {
+        let mut list = ProcessList::new(999);
+        list.replace(
+            vec![
+                process(1, "Firefox", 4.0, 10, "Sleeping"),
+                process(2, "rust-analyzer", 2.0, 20, "Running"),
+            ],
+            Instant::now(),
+        );
+        list.set_query("FIRE");
+        assert_eq!(list.visible().len(), 1);
+        assert_eq!(list.visible()[0].name, "Firefox");
+    }
+
+    #[test]
+    fn every_column_sorts_with_pid_tie_breaking() {
+        let rows = vec![
+            process(3, "beta", 200.0, 20, "Sleeping"),
+            process(1, "alpha", 10.0, 30, "Running"),
+            process(2, "alpha", 10.0, 10, "Running"),
+        ];
+        let mut list = ProcessList::new(999);
+        list.replace(rows, Instant::now());
+
+        for column in [
+            SortColumn::Pid,
+            SortColumn::Name,
+            SortColumn::Cpu,
+            SortColumn::Memory,
+            SortColumn::Status,
+        ] {
+            list.set_sort(column, SortDirection::Ascending);
+            assert_eq!(list.visible().len(), 3);
+            list.set_sort(column, SortDirection::Descending);
+            assert_eq!(list.visible().len(), 3);
+        }
+
+        list.set_sort(SortColumn::Cpu, SortDirection::Ascending);
+        assert_eq!(list.visible()[0].identity.pid, 1);
+        assert_eq!(list.visible()[1].identity.pid, 2);
+        assert_eq!(list.visible()[2].cpu_percent, 200.0);
+    }
+
+    #[test]
+    fn force_kill_only_appears_after_grace_period() {
+        let now = Instant::now();
+        let identity = ProcessIdentity {
+            pid: 7,
+            start_time: 42,
+        };
+        let mut list = ProcessList::new(999);
+        list.mark_termination_requested(identity, now);
+        assert!(list.is_pending(identity));
+        assert!(!list.force_available(identity, now + Duration::from_secs(2)));
+        assert!(list.force_available(identity, now + FORCE_KILL_GRACE));
+
+        list.replace(Vec::new(), now + FORCE_KILL_GRACE);
+        assert!(!list.is_pending(identity));
+    }
+
+    #[test]
+    fn formatting_uses_decimal_units() {
+        assert_eq!(format_decimal_bytes(1_500.0), "1.5 kB");
+        assert_eq!(format_rate(2_000_000.0), "2.0 MB/s");
+        assert_eq!(memory_megabytes(25_000_000), 25.0);
+    }
+
+    #[test]
+    fn signal_errors_are_actionable() {
+        assert!(
+            ProcessSignalError::PermissionOrExited(12)
+                .to_string()
+                .contains("elevated permissions")
+        );
+        assert!(
+            ProcessSignalError::ReusedPid(12)
+                .to_string()
+                .contains("different process")
+        );
+    }
+}

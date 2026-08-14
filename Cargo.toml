@@ -9,17 +9,16 @@ publish = false
 
 [dependencies]
 anyhow = "=1.0.102"
-gpui = { version = "=0.2.2", git = "https://github.com/zed-industries/zed" }
-gpui_platform = { version = "=0.1.0", git = "https://github.com/zed-industries/zed", features = [
+gpui = { version = "=0.2.2", git = "https://github.com/zed-industries/zed", rev = "69e2130295c2649963eb639fc70b4f2ee8ea1624", features = [
     "font-kit",
     "runtime_shaders",
     "wayland",
     "x11",
 ] }
-gpui-component = { version = "=0.5.2", git = "https://github.com/longbridge/gpui-component", rev = "7cf072b5843ccf34219e8f5ff552c53537bb404f" }
-gpui-component-assets = { version = "=0.5.1", git = "https://github.com/longbridge/gpui-component", rev = "7cf072b5843ccf34219e8f5ff552c53537bb404f" }
+gpui-component = { version = "=0.5.1", git = "https://github.com/longbridge/gpui-component", rev = "0f0ab35233212f8f3277028995caf0c41e13ee6c" }
+gpui-component-assets = { version = "=0.5.1", git = "https://github.com/longbridge/gpui-component", rev = "0f0ab35233212f8f3277028995caf0c41e13ee6c" }
 smol = "=2.0.2"
-# 0.39 requires Rust 1.95; 0.38 is the newest release compatible with Rust 1.94.
+# The 0.38 line supports Rust 1.94; 0.39 requires Rust 1.95.
 sysinfo = "=0.38.0"
 
 [profile.dev]
@@ -28,7 +27,6 @@ debug = "limited"
 
 [profile.dev.package]
 gpui = { opt-level = 3 }
-gpui_platform = { opt-level = 3 }
 resvg = { opt-level = 3 }
 rustybuzz = { opt-level = 3 }
 taffy = { opt-level = 3 }
@@ -37,3 +35,8 @@ ttf-parser = { opt-level = 3 }
 [lints.clippy]
 dbg_macro = "deny"
 todo = "deny"
+
+[patch.crates-io]
+# gpui-component 0.5.1 targets GPUI 0.2.2. Redirect its registry dependency to
+# Zed's matching tagged source so the entire UI uses one GPUI type universe.
+gpui = { git = "https://github.com/zed-industries/zed", rev = "69e2130295c2649963eb639fc70b4f2ee8ea1624" }

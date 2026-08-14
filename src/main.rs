@@ -1,3 +1,6 @@
+mod state;
+
 fn main() {
-    println!("Rustat bootstrap");
+    let _collector = state::SystemCollector::new();
+    println!("Rustat collector initialized");
 }
