@@ -7,6 +7,7 @@ use std::{
 
 use sysinfo::{
     Networks, Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, Signal, System,
+    UpdateKind, Users,
 };
 
 pub const HISTORY_CAPACITY: usize = 60;
@@ -46,10 +47,24 @@ pub struct ProcessIdentity {
 #[derive(Clone, Debug)]
 pub struct ProcessSnapshot {
     pub identity: ProcessIdentity,
+    pub parent_pid: Option<u32>,
     pub name: String,
+    pub command: String,
+    pub executable: String,
+    pub current_directory: String,
+    pub user: String,
     pub cpu_percent: f32,
     pub memory_bytes: u64,
+    pub virtual_memory_bytes: u64,
+    pub run_time_seconds: u64,
     pub status: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProcessHistorySample {
+    pub sequence: u64,
+    pub cpu_percent: f64,
+    pub memory_bytes: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -91,6 +106,7 @@ impl SystemStats {
 pub struct SystemCollector {
     system: System,
     networks: Networks,
+    users: Users,
     sequence: u64,
     last_sample: Instant,
 }
@@ -104,6 +120,7 @@ impl SystemCollector {
         Self {
             system,
             networks,
+            users: Users::new_with_refreshed_list(),
             sequence: 0,
             last_sample: Instant::now(),
         }
@@ -126,6 +143,10 @@ impl SystemCollector {
                 ProcessRefreshKind::nothing()
                     .with_cpu()
                     .with_memory()
+                    .with_user(UpdateKind::OnlyIfNotSet)
+                    .with_cmd(UpdateKind::OnlyIfNotSet)
+                    .with_exe(UpdateKind::OnlyIfNotSet)
+                    .with_cwd(UpdateKind::OnlyIfNotSet)
                     .without_tasks(),
             );
             Some(self.collect_processes())
@@ -181,9 +202,31 @@ impl SystemCollector {
                     pid: pid.as_u32(),
                     start_time: process.start_time(),
                 },
+                parent_pid: process.parent().map(|pid| pid.as_u32()),
                 name: process.name().to_string_lossy().into_owned(),
+                command: process
+                    .cmd()
+                    .iter()
+                    .map(|part| part.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                executable: process
+                    .exe()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                current_directory: process
+                    .cwd()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                user: process
+                    .user_id()
+                    .and_then(|id| self.users.get_user_by_id(id))
+                    .map(|user| user.name().to_owned())
+                    .unwrap_or_else(|| "Unknown".to_owned()),
                 cpu_percent: process.cpu_usage(),
                 memory_bytes: process.memory(),
+                virtual_memory_bytes: process.virtual_memory(),
+                run_time_seconds: process.run_time(),
                 status: format_process_status(process.status()).to_owned(),
             })
             .collect()
@@ -221,6 +264,8 @@ pub struct ProcessList {
     sort_column: SortColumn,
     sort_direction: SortDirection,
     pending_termination: HashMap<ProcessIdentity, Instant>,
+    history: HashMap<ProcessIdentity, VecDeque<ProcessHistorySample>>,
+    refresh_sequence: u64,
     feedback: Option<InlineFeedback>,
     own_pid: u32,
 }
@@ -240,6 +285,8 @@ impl ProcessList {
             sort_column: SortColumn::Cpu,
             sort_direction: SortDirection::Descending,
             pending_termination: HashMap::new(),
+            history: HashMap::new(),
+            refresh_sequence: 0,
             feedback: None,
             own_pid,
         }
@@ -247,6 +294,23 @@ impl ProcessList {
 
     pub fn replace(&mut self, processes: Vec<ProcessSnapshot>, now: Instant) {
         self.source = processes;
+        self.refresh_sequence += 1;
+        for process in &self.source {
+            let history = self.history.entry(process.identity).or_default();
+            if history.len() == HISTORY_CAPACITY {
+                history.pop_front();
+            }
+            history.push_back(ProcessHistorySample {
+                sequence: self.refresh_sequence,
+                cpu_percent: f64::from(process.cpu_percent),
+                memory_bytes: process.memory_bytes as f64,
+            });
+        }
+        self.history.retain(|identity, _| {
+            self.source
+                .iter()
+                .any(|process| process.identity == *identity)
+        });
         self.pending_termination.retain(|identity, _| {
             self.source
                 .iter()
@@ -279,6 +343,16 @@ impl ProcessList {
 
     pub fn visible(&self) -> &[ProcessSnapshot] {
         &self.visible
+    }
+
+    pub fn process(&self, identity: ProcessIdentity) -> Option<&ProcessSnapshot> {
+        self.source
+            .iter()
+            .find(|process| process.identity == identity)
+    }
+
+    pub fn history(&self, identity: ProcessIdentity) -> Option<&VecDeque<ProcessHistorySample>> {
+        self.history.get(&identity)
     }
 
     pub fn total_count(&self) -> usize {
@@ -510,9 +584,16 @@ mod tests {
                 pid,
                 start_time: u64::from(pid),
             },
+            parent_pid: None,
             name: name.to_owned(),
+            command: name.to_owned(),
+            executable: format!("/usr/bin/{name}"),
+            current_directory: "/tmp".to_owned(),
+            user: "tester".to_owned(),
             cpu_percent: cpu,
             memory_bytes: memory,
+            virtual_memory_bytes: memory.saturating_mul(2),
+            run_time_seconds: 60,
             status: status.to_owned(),
         }
     }
@@ -600,6 +681,29 @@ mod tests {
         list.set_query("FIRE");
         assert_eq!(list.visible().len(), 1);
         assert_eq!(list.visible()[0].name, "Firefox");
+    }
+
+    #[test]
+    fn process_history_is_bounded_and_removed_when_process_exits() {
+        let mut list = ProcessList::new(999);
+        for sample in 0..65 {
+            list.replace(
+                vec![process(7, "worker", sample as f32, sample, "Running")],
+                Instant::now(),
+            );
+        }
+        let identity = ProcessIdentity {
+            pid: 7,
+            start_time: 7,
+        };
+        let history = list.history(identity).unwrap();
+        assert_eq!(history.len(), HISTORY_CAPACITY);
+        assert_eq!(history.front().unwrap().sequence, 6);
+        assert_eq!(history.back().unwrap().cpu_percent, 64.0);
+
+        list.replace(Vec::new(), Instant::now());
+        assert!(list.history(identity).is_none());
+        assert!(list.process(identity).is_none());
     }
 
     #[test]

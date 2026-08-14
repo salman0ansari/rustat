@@ -13,14 +13,15 @@ use gpui_component::{
     input::{Input, InputEvent, InputState},
     progress::Progress,
     scroll::ScrollableElement as _,
-    table::{Table, TableState},
+    table::{Table, TableEvent, TableState},
     v_flex,
 };
 use smol::Timer;
 
 use crate::{
     state::{
-        HistorySample, PollUpdate, SystemCollector, SystemStats, format_decimal_bytes, format_rate,
+        HistorySample, PollUpdate, ProcessHistorySample, ProcessIdentity, ProcessSnapshot,
+        SystemCollector, SystemStats, format_decimal_bytes, format_rate,
     },
     ui::processes::ProcessTableDelegate,
 };
@@ -40,6 +41,7 @@ pub struct Dashboard {
     stats: SystemStats,
     process_table: Entity<TableState<ProcessTableDelegate>>,
     search_input: Entity<InputState>,
+    selected_process: Option<ProcessIdentity>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -50,26 +52,29 @@ impl Dashboard {
         let process_table = cx.new(|cx| {
             TableState::new(ProcessTableDelegate::new(), window, cx)
                 .col_selectable(false)
-                .row_selectable(false)
+                .row_selectable(true)
                 .col_movable(false)
         });
 
         let table_for_search = process_table.clone();
         let input_for_search = search_input.clone();
-        let subscriptions = vec![cx.subscribe_in(
-            &search_input,
-            window,
-            move |_, _, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::Change) {
-                    let query = input_for_search.read(cx).value().to_string();
-                    table_for_search.update(cx, |table, cx| {
-                        table.delegate_mut().processes_mut().set_query(query);
-                        table.refresh(cx);
-                        cx.notify();
-                    });
-                }
-            },
-        )];
+        let subscriptions = vec![
+            cx.subscribe_in(
+                &search_input,
+                window,
+                move |_, _, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        let query = input_for_search.read(cx).value().to_string();
+                        table_for_search.update(cx, |table, cx| {
+                            table.delegate_mut().processes_mut().set_query(query);
+                            table.refresh(cx);
+                            cx.notify();
+                        });
+                    }
+                },
+            ),
+            cx.subscribe_in(&process_table, window, Self::on_table_event),
+        ];
 
         cx.spawn(async move |this, cx| {
             let mut collector = cx.background_spawn(async { SystemCollector::new() }).await;
@@ -100,8 +105,30 @@ impl Dashboard {
             stats: SystemStats::default(),
             process_table,
             search_input,
+            selected_process: None,
             _subscriptions: subscriptions,
         }
+    }
+
+    fn on_table_event(
+        &mut self,
+        table: &Entity<TableState<ProcessTableDelegate>>,
+        event: &TableEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let row = match event {
+            TableEvent::SelectRow(row) | TableEvent::DoubleClickedRow(row) => *row,
+            _ => return,
+        };
+        self.selected_process = table
+            .read(cx)
+            .delegate()
+            .processes()
+            .visible()
+            .get(row)
+            .map(|process| process.identity);
+        cx.notify();
     }
 
     fn apply_update(&mut self, update: PollUpdate, cx: &mut Context<Self>) {
@@ -115,6 +142,16 @@ impl Dashboard {
                 table.refresh(cx);
                 cx.notify();
             });
+            if self.selected_process.is_some_and(|identity| {
+                self.process_table
+                    .read(cx)
+                    .delegate()
+                    .processes()
+                    .process(identity)
+                    .is_none()
+            }) {
+                self.selected_process = None;
+            }
         }
         cx.notify();
     }
@@ -342,14 +379,215 @@ impl Dashboard {
         )
     }
 
+    fn render_inspector_field(
+        &self,
+        label: &'static str,
+        value: String,
+        cx: &App,
+    ) -> impl IntoElement {
+        v_flex()
+            .gap_1()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(label),
+            )
+            .child(div().text_sm().child(if value.is_empty() {
+                "Not available".to_owned()
+            } else {
+                value
+            }))
+    }
+
+    fn render_process_inspector(
+        &self,
+        process: ProcessSnapshot,
+        history: Vec<ProcessHistorySample>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let cpu_chart = AreaChart::new(history.clone())
+            .x(|sample| sample.sequence.to_string())
+            .y(|sample| sample.cpu_percent)
+            .stroke(accent())
+            .fill(accent().opacity(0.16))
+            .natural()
+            .tick_margin(8);
+        let memory_chart = AreaChart::new(history)
+            .x(|sample| sample.sequence.to_string())
+            .y(|sample| sample.memory_bytes)
+            .stroke(accent_light())
+            .fill(accent_light().opacity(0.10))
+            .natural()
+            .tick_margin(8);
+
+        v_flex()
+            .w(px(360.))
+            .h_full()
+            .flex_none()
+            .border_l_1()
+            .border_color(cx.theme().border)
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .h_11()
+                    .flex_none()
+                    .px_3()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(Icon::new(IconName::Inspector).text_color(accent()))
+                            .child(div().font_semibold().child("Process inspector")),
+                    )
+                    .child(
+                        Button::new("close-process-inspector")
+                            .icon(IconName::Close)
+                            .ghost()
+                            .small()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.selected_process = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .overflow_y_scrollbar()
+                    .p_3()
+                    .gap_4()
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(div().text_lg().font_semibold().child(process.name.clone()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!(
+                                        "PID {} · {} · {}",
+                                        process.identity.pid, process.status, process.user
+                                    )),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("CPU / CORE"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_lg()
+                                            .font_semibold()
+                                            .text_color(accent())
+                                            .child(format!("{:.1}%", process.cpu_percent)),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("RESIDENT RAM"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_lg()
+                                            .font_semibold()
+                                            .text_color(accent_light())
+                                            .child(format_decimal_bytes(
+                                                process.memory_bytes as f64,
+                                            )),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("CPU HISTORY"),
+                            )
+                            .child(div().h(px(58.)).w_full().child(cpu_chart)),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("RAM HISTORY"),
+                            )
+                            .child(div().h(px(58.)).w_full().child(memory_chart)),
+                    )
+                    .child(self.render_inspector_field("COMMAND", process.command.clone(), cx))
+                    .child(self.render_inspector_field(
+                        "EXECUTABLE",
+                        process.executable.clone(),
+                        cx,
+                    ))
+                    .child(self.render_inspector_field(
+                        "WORKING DIRECTORY",
+                        process.current_directory.clone(),
+                        cx,
+                    ))
+                    .child(
+                        self.render_inspector_field(
+                            "PARENT PID",
+                            process
+                                .parent_pid
+                                .map(|pid| pid.to_string())
+                                .unwrap_or_else(|| "None".to_owned()),
+                            cx,
+                        ),
+                    )
+                    .child(self.render_inspector_field(
+                        "VIRTUAL MEMORY",
+                        format_decimal_bytes(process.virtual_memory_bytes as f64),
+                        cx,
+                    ))
+                    .child(self.render_inspector_field(
+                        "RUN TIME",
+                        format_duration(process.run_time_seconds),
+                        cx,
+                    )),
+            )
+    }
+
     fn render_processes(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (total, visible, feedback) = {
+        let (total, visible, feedback, inspector) = {
             let table = self.process_table.read(cx);
             let processes = table.delegate().processes();
             (
                 processes.total_count(),
                 processes.visible().len(),
                 processes.feedback().cloned(),
+                self.selected_process.and_then(|identity| {
+                    processes.process(identity).cloned().map(|process| {
+                        let history = processes
+                            .history(identity)
+                            .map(|history| history.iter().cloned().collect())
+                            .unwrap_or_default();
+                        (process, history)
+                    })
+                }),
             )
         };
 
@@ -432,13 +670,34 @@ impl Dashboard {
                 )
             })
             .child(
-                div().flex_1().overflow_hidden().child(
-                    Table::new(&self.process_table)
-                        .bordered(false)
-                        .stripe(true)
-                        .small(),
-                ),
+                h_flex()
+                    .flex_1()
+                    .overflow_hidden()
+                    .child(
+                        div().flex_1().h_full().overflow_hidden().child(
+                            Table::new(&self.process_table)
+                                .bordered(false)
+                                .stripe(true)
+                                .small(),
+                        ),
+                    )
+                    .when_some(inspector, |panel, (process, history)| {
+                        panel.child(self.render_process_inspector(process, history, cx))
+                    }),
             )
+    }
+}
+
+fn format_duration(seconds: u64) -> String {
+    let days = seconds / 86_400;
+    let hours = (seconds % 86_400) / 3_600;
+    let minutes = (seconds % 3_600) / 60;
+    if days > 0 {
+        format!("{days}d {hours}h {minutes}m")
+    } else if hours > 0 {
+        format!("{hours}h {minutes}m")
+    } else {
+        format!("{minutes}m {}s", seconds % 60)
     }
 }
 
