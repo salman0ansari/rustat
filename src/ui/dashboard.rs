@@ -181,13 +181,12 @@ impl Dashboard {
             TableEvent::SelectRow(row) | TableEvent::DoubleClickedRow(row) => *row,
             _ => return,
         };
-        self.selected_process = table
-            .read(cx)
-            .delegate()
-            .processes()
+        let processes = table.read(cx).delegate().processes();
+        self.selected_process = processes
             .visible()
             .get(row)
-            .map(|process| process.identity);
+            .map(|process| process.identity)
+            .filter(|identity| processes.process(*identity).is_some());
         cx.notify();
     }
 
@@ -1548,12 +1547,13 @@ impl Dashboard {
     }
 
     fn render_processes(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (total, visible, feedback, view_mode, layout_label, inspector) = {
+        let (total, visible, exited, feedback, view_mode, layout_label, inspector) = {
             let table = self.process_table.read(cx);
             let processes = table.delegate().processes();
             (
                 processes.total_count(),
-                processes.visible().len(),
+                processes.visible_live_count(),
+                processes.visible_exited_count(),
                 processes.feedback().cloned(),
                 processes.view_mode(),
                 table
@@ -1600,7 +1600,11 @@ impl Dashboard {
                                 div()
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
-                                    .child(if visible == total {
+                                    .child(if exited > 0 && visible == total {
+                                        format!("{total} running · {exited} exited recently")
+                                    } else if exited > 0 {
+                                        format!("{visible} of {total} · {exited} exited recently")
+                                    } else if visible == total {
                                         format!("{total} running")
                                     } else {
                                         format!("{visible} of {total}")

@@ -1,8 +1,8 @@
 use std::time::Instant;
 
 use gpui::{
-    App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Styled as _, Window,
-    div, prelude::FluentBuilder as _, px,
+    App, AppContext as _, Context, Div, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Stateful, Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
@@ -13,8 +13,8 @@ use gpui_component::{
 use sysinfo::Signal;
 
 use crate::state::{
-    ProcessIdentity, ProcessList, SortColumn, SortDirection, format_rate, memory_megabytes,
-    signal_process,
+    ProcessIdentity, ProcessLifecycle, ProcessList, SortColumn, SortDirection, format_rate,
+    memory_megabytes, signal_process,
 };
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -348,6 +348,28 @@ impl TableDelegate for ProcessTableDelegate {
         cx.notify();
     }
 
+    fn render_tr(
+        &mut self,
+        row_ix: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> Stateful<Div> {
+        let lifecycle = self
+            .processes
+            .visible()
+            .get(row_ix)
+            .map(|process| self.processes.lifecycle(process.identity, Instant::now()))
+            .unwrap_or_default();
+        div()
+            .id(("row", row_ix))
+            .when(lifecycle == ProcessLifecycle::Started, |row| {
+                row.bg(cx.theme().success.opacity(0.08))
+            })
+            .when(lifecycle == ProcessLifecycle::Exited, |row| {
+                row.bg(cx.theme().danger.opacity(0.08))
+            })
+    }
+
     fn render_td(
         &mut self,
         row_ix: usize,
@@ -367,14 +389,29 @@ impl TableDelegate for ProcessTableDelegate {
                 .into_any_element(),
             Some(ProcessColumn::Name) => {
                 let is_favorite = self.processes.is_favorite(process.identity);
+                let lifecycle = self.processes.lifecycle(process.identity, Instant::now());
                 let tree_prefix = if process.tree_depth > 0 { "↳ " } else { "" };
                 let favorite_prefix = if is_favorite { "★ " } else { "" };
+                let lifecycle_suffix = match lifecycle {
+                    ProcessLifecycle::Started => "  NEW",
+                    ProcessLifecycle::Exited => "  EXITED",
+                    ProcessLifecycle::Live => "",
+                };
                 div()
                     .pl(px((process.tree_depth as f32) * 16.))
                     .text_sm()
                     .truncate()
                     .when(is_favorite, |cell| cell.text_color(cx.theme().primary))
-                    .child(format!("{tree_prefix}{favorite_prefix}{}", process.name))
+                    .when(lifecycle == ProcessLifecycle::Started, |cell| {
+                        cell.text_color(cx.theme().success)
+                    })
+                    .when(lifecycle == ProcessLifecycle::Exited, |cell| {
+                        cell.text_color(cx.theme().danger)
+                    })
+                    .child(format!(
+                        "{tree_prefix}{favorite_prefix}{}{lifecycle_suffix}",
+                        process.name
+                    ))
                     .into_any_element()
             }
             Some(ProcessColumn::User) => div()
@@ -404,15 +441,27 @@ impl TableDelegate for ProcessTableDelegate {
                 .into_any_element(),
             Some(ProcessColumn::Status) => div()
                 .text_xs()
-                .text_color(cx.theme().muted_foreground)
+                .text_color(
+                    if self.processes.lifecycle(process.identity, Instant::now())
+                        == ProcessLifecycle::Exited
+                    {
+                        cx.theme().danger
+                    } else {
+                        cx.theme().muted_foreground
+                    },
+                )
                 .child(process.status)
                 .into_any_element(),
             Some(ProcessColumn::Action) => {
                 let identity = process.identity;
                 let own_process = identity.pid == self.processes.own_pid();
+                let exited =
+                    self.processes.lifecycle(identity, Instant::now()) == ProcessLifecycle::Exited;
                 let force = self.processes.force_available(identity, Instant::now());
                 let pending = self.processes.is_pending(identity) && !force;
-                let label = if force {
+                let label = if exited {
+                    "Exited"
+                } else if force {
                     "Force Kill"
                 } else if pending {
                     "Ending…"
@@ -426,7 +475,7 @@ impl TableDelegate for ProcessTableDelegate {
                     .small()
                     .ghost()
                     .when(force, |button| button.danger())
-                    .disabled(own_process || pending)
+                    .disabled(own_process || pending || exited)
                     .on_click(move |_, window, cx| {
                         Self::open_signal_dialog(
                             table.clone(),

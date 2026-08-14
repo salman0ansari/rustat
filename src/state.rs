@@ -15,6 +15,7 @@ use crate::hardware::{GpuSnapshot, collect_gpus};
 use crate::psi::{PsiCollector, PsiSnapshot};
 
 pub const FORCE_KILL_GRACE: Duration = Duration::from_secs(3);
+pub const PROCESS_LIFECYCLE_HIGHLIGHT: Duration = Duration::from_secs(6);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HistoryRange {
@@ -470,6 +471,20 @@ pub enum ProcessViewMode {
     Tree,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProcessLifecycle {
+    #[default]
+    Live,
+    Started,
+    Exited,
+}
+
+#[derive(Debug)]
+struct ExitedProcess {
+    snapshot: ProcessSnapshot,
+    exited_at: Instant,
+}
+
 #[derive(Clone, Debug)]
 pub struct InlineFeedback {
     pub message: String,
@@ -488,6 +503,8 @@ pub struct ProcessList {
     history: HashMap<ProcessIdentity, VecDeque<ProcessHistorySample>>,
     history_capacity: usize,
     favorites: HashSet<ProcessIdentity>,
+    started_at: HashMap<ProcessIdentity, Instant>,
+    recently_exited: HashMap<ProcessIdentity, ExitedProcess>,
     refresh_sequence: u64,
     feedback: Option<InlineFeedback>,
     own_pid: u32,
@@ -513,6 +530,8 @@ impl ProcessList {
             history: HashMap::new(),
             history_capacity: HistoryRange::default().process_capacity(),
             favorites: HashSet::new(),
+            started_at: HashMap::new(),
+            recently_exited: HashMap::new(),
             refresh_sequence: 0,
             feedback: None,
             own_pid,
@@ -527,10 +546,59 @@ impl ProcessList {
 
     pub fn replace_with_history(
         &mut self,
-        processes: Vec<ProcessSnapshot>,
+        mut processes: Vec<ProcessSnapshot>,
         now: Instant,
         capture_history: bool,
     ) {
+        let was_loaded = self.has_loaded;
+        let previous = self
+            .source
+            .iter()
+            .map(|process| (process.identity, process.clone()))
+            .collect::<HashMap<_, _>>();
+        let incoming = processes
+            .iter()
+            .map(|process| process.identity)
+            .collect::<HashSet<_>>();
+
+        if was_loaded {
+            for (identity, snapshot) in previous
+                .iter()
+                .filter(|(identity, _)| !incoming.contains(identity))
+            {
+                let mut snapshot = snapshot.clone();
+                snapshot.status = "Exited".to_owned();
+                snapshot.cpu_percent = 0.0;
+                snapshot.disk_read_bytes_per_second = 0.0;
+                snapshot.disk_write_bytes_per_second = 0.0;
+                self.recently_exited.insert(
+                    *identity,
+                    ExitedProcess {
+                        snapshot,
+                        exited_at: now,
+                    },
+                );
+            }
+            for process in &processes {
+                if !previous.contains_key(&process.identity) {
+                    self.started_at.insert(process.identity, now);
+                }
+            }
+        }
+
+        for process in &processes {
+            self.recently_exited.remove(&process.identity);
+        }
+        self.started_at.retain(|identity, started_at| {
+            incoming.contains(identity)
+                && now.saturating_duration_since(*started_at) < PROCESS_LIFECYCLE_HIGHLIGHT
+        });
+        self.recently_exited.retain(|_, exited| {
+            now.saturating_duration_since(exited.exited_at) < PROCESS_LIFECYCLE_HIGHLIGHT
+        });
+        for process in &mut processes {
+            process.tree_depth = 0;
+        }
         self.source = processes;
         self.has_loaded = true;
         if capture_history {
@@ -601,6 +669,18 @@ impl ProcessList {
             .find(|process| process.identity == identity)
     }
 
+    pub fn lifecycle(&self, identity: ProcessIdentity, now: Instant) -> ProcessLifecycle {
+        if self.recently_exited.contains_key(&identity) {
+            ProcessLifecycle::Exited
+        } else if self.started_at.get(&identity).is_some_and(|started_at| {
+            now.saturating_duration_since(*started_at) < PROCESS_LIFECYCLE_HIGHLIGHT
+        }) {
+            ProcessLifecycle::Started
+        } else {
+            ProcessLifecycle::Live
+        }
+    }
+
     pub fn set_favorites(&mut self, favorites: impl IntoIterator<Item = ProcessIdentity>) {
         self.favorites = favorites.into_iter().collect();
         self.rebuild_visible();
@@ -640,6 +720,20 @@ impl ProcessList {
 
     pub fn total_count(&self) -> usize {
         self.source.len()
+    }
+
+    pub fn visible_live_count(&self) -> usize {
+        self.visible
+            .iter()
+            .filter(|process| !self.recently_exited.contains_key(&process.identity))
+            .count()
+    }
+
+    pub fn visible_exited_count(&self) -> usize {
+        self.visible
+            .iter()
+            .filter(|process| self.recently_exited.contains_key(&process.identity))
+            .count()
     }
 
     pub fn query(&self) -> &str {
@@ -703,6 +797,7 @@ impl ProcessList {
                 self.visible = self
                     .source
                     .iter()
+                    .chain(self.recently_exited.values().map(|exited| &exited.snapshot))
                     .filter(|process| {
                         self.query.is_empty() || process.name.to_lowercase().contains(&self.query)
                     })
@@ -713,9 +808,14 @@ impl ProcessList {
                     })
                     .collect();
                 self.visible.sort_by(|left, right| {
-                    self.favorites
-                        .contains(&right.identity)
-                        .cmp(&self.favorites.contains(&left.identity))
+                    self.recently_exited
+                        .contains_key(&left.identity)
+                        .cmp(&self.recently_exited.contains_key(&right.identity))
+                        .then_with(|| {
+                            self.favorites
+                                .contains(&right.identity)
+                                .cmp(&self.favorites.contains(&left.identity))
+                        })
                         .then_with(|| compare_processes(left, right, column, direction))
                 });
             }
@@ -725,6 +825,15 @@ impl ProcessList {
                     &self.query,
                     self.sort_column,
                     self.sort_direction,
+                );
+                self.visible.extend(
+                    self.recently_exited
+                        .values()
+                        .filter(|exited| {
+                            self.query.is_empty()
+                                || exited.snapshot.name.to_lowercase().contains(&self.query)
+                        })
+                        .map(|exited| exited.snapshot.clone()),
                 );
             }
         }
@@ -1177,6 +1286,68 @@ mod tests {
         );
         assert_eq!(ProcessIdentity::from_storage_key("42"), None);
         assert_eq!(ProcessIdentity::from_storage_key("x:1"), None);
+    }
+
+    #[test]
+    fn lifecycle_highlights_changes_without_flashing_initial_rows() {
+        let now = Instant::now();
+        let mut list = ProcessList::new(999);
+        let original = process(7, "original", 1.0, 10, "Running");
+        let original_identity = original.identity;
+        list.replace(vec![original.clone()], now);
+        assert_eq!(
+            list.lifecycle(original_identity, now),
+            ProcessLifecycle::Live
+        );
+
+        let newcomer = process(8, "newcomer", 2.0, 20, "Running");
+        let newcomer_identity = newcomer.identity;
+        list.replace(vec![original, newcomer], now + Duration::from_secs(1));
+        assert_eq!(
+            list.lifecycle(newcomer_identity, now + Duration::from_secs(1)),
+            ProcessLifecycle::Started
+        );
+
+        list.replace(Vec::new(), now + Duration::from_secs(2));
+        assert_eq!(
+            list.lifecycle(original_identity, now + Duration::from_secs(2)),
+            ProcessLifecycle::Exited
+        );
+        assert!(
+            list.visible()
+                .iter()
+                .any(|process| process.identity == original_identity && process.status == "Exited")
+        );
+
+        list.replace(
+            Vec::new(),
+            now + PROCESS_LIFECYCLE_HIGHLIGHT + Duration::from_secs(3),
+        );
+        assert!(list.visible().is_empty());
+    }
+
+    #[test]
+    fn lifecycle_distinguishes_pid_reuse() {
+        let now = Instant::now();
+        let mut list = ProcessList::new(999);
+        let old = process(7, "old", 1.0, 10, "Running");
+        let old_identity = old.identity;
+        list.replace(vec![old], now);
+
+        let mut reused = process(7, "reused", 1.0, 10, "Running");
+        reused.identity.start_time += 100;
+        let reused_identity = reused.identity;
+        list.replace(vec![reused], now + Duration::from_secs(1));
+
+        assert_eq!(
+            list.lifecycle(old_identity, now + Duration::from_secs(1)),
+            ProcessLifecycle::Exited
+        );
+        assert_eq!(
+            list.lifecycle(reused_identity, now + Duration::from_secs(1)),
+            ProcessLifecycle::Started
+        );
+        assert_eq!(list.visible().len(), 2);
     }
 
     #[test]
