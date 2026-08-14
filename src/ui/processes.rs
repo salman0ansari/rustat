@@ -34,9 +34,9 @@ impl ProcessTableDelegate {
             processes: ProcessList::default(),
             columns: vec![
                 Column::new("pid", "PID").width(76.).sortable(),
-                Column::new("name", "Name").width(330.).sortable(),
-                Column::new("cpu", "CPU %")
-                    .width(92.)
+                Column::new("name", "Name").width(320.).sortable(),
+                Column::new("cpu", "CPU % / core")
+                    .width(114.)
                     .sortable()
                     .sort(ColumnSort::Descending),
                 Column::new("memory", "RAM (MB)").width(112.).sortable(),
@@ -194,7 +194,7 @@ impl TableDelegate for ProcessTableDelegate {
                 .into_any_element(),
             COL_CPU => div()
                 .text_sm()
-                .child(format!("{:.1}", process.cpu_percent))
+                .child(format!("{:.1}%", process.cpu_percent))
                 .into_any_element(),
             COL_MEMORY => div()
                 .text_sm()
