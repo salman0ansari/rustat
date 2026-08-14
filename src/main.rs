@@ -1,5 +1,6 @@
 #![cfg_attr(not(target_os = "linux"), allow(unused))]
 
+mod hardware;
 mod state;
 mod ui;
 

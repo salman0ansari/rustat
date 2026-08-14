@@ -276,19 +276,22 @@ impl Dashboard {
         let used = format_decimal_bytes(current.memory_used as f64);
         let total = format_decimal_bytes(current.memory_total as f64);
         let percent = current.memory_percent();
+        let swap_used = format_decimal_bytes(current.swap_used as f64);
+        let swap_total = format_decimal_bytes(current.swap_total as f64);
+        let swap_percent = current.swap_percent();
 
         self.card_shell("Memory", IconName::Frame, cx).child(
             v_flex()
                 .flex_1()
-                .p_4()
+                .p_3()
                 .justify_center()
-                .gap_4()
+                .gap_3()
                 .child(
                     v_flex()
                         .gap_1()
                         .child(
                             div()
-                                .text_3xl()
+                                .text_2xl()
                                 .font_semibold()
                                 .text_color(accent())
                                 .child(format!("{percent:.1}%")),
@@ -302,13 +305,33 @@ impl Dashboard {
                 )
                 .child(Progress::new().h_2().w_full().bg(accent()).value(percent))
                 .child(
-                    div()
-                        .rounded_lg()
-                        .bg(cx.theme().muted.opacity(0.5))
-                        .p_3()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("Physical memory currently in use across the system."),
+                    v_flex()
+                        .gap_2()
+                        .pt_1()
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .child(div().text_sm().font_medium().child("Swap"))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(if current.swap_total == 0 {
+                                            "Not configured".to_owned()
+                                        } else {
+                                            format!(
+                                                "{swap_used} of {swap_total} · {swap_percent:.1}%"
+                                            )
+                                        }),
+                                ),
+                        )
+                        .child(
+                            Progress::new()
+                                .h_2()
+                                .w_full()
+                                .bg(accent_light())
+                                .value(swap_percent),
+                        ),
                 ),
         )
     }
@@ -402,8 +425,8 @@ impl Dashboard {
 
         h_flex()
             .h(px(SYSTEM_ROW_HEIGHT))
-            .w_full()
-            .flex_none()
+            .min_w(px(0.))
+            .flex_1()
             .overflow_hidden()
             .rounded_lg()
             .border_1()
@@ -412,7 +435,7 @@ impl Dashboard {
             .child(
                 v_flex()
                     .h_full()
-                    .w(px(260.))
+                    .w(px(190.))
                     .flex_none()
                     .px_3()
                     .justify_center()
@@ -471,7 +494,7 @@ impl Dashboard {
             .child(
                 v_flex()
                     .h_full()
-                    .w(px(310.))
+                    .w(px(215.))
                     .flex_none()
                     .px_3()
                     .justify_center()
@@ -521,6 +544,139 @@ impl Dashboard {
                                 .child("No mounted storage detected"),
                         )
                     }),
+            )
+    }
+
+    fn render_hardware_overview(&self, cx: &App) -> impl IntoElement {
+        let current = self.stats.latest();
+        let hottest = current.temperatures.iter().max_by(|left, right| {
+            left.celsius
+                .partial_cmp(&right.celsius)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let gpu = current.gpus.first();
+
+        v_flex()
+            .h(px(SYSTEM_ROW_HEIGHT))
+            .w(px(330.))
+            .flex_none()
+            .overflow_hidden()
+            .rounded_lg()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().secondary)
+            .child(
+                h_flex()
+                    .h_9()
+                    .flex_none()
+                    .px_3()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(Icon::new(IconName::Asterisk).text_color(accent()))
+                    .child(div().font_medium().child("Sensors & GPU")),
+            )
+            .child(
+                h_flex()
+                    .flex_1()
+                    .px_3()
+                    .gap_4()
+                    .child(
+                        v_flex()
+                            .w(px(112.))
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("HOTTEST SENSOR"),
+                            )
+                            .when_some(hottest, |column, sensor| {
+                                column
+                                    .child(
+                                        div()
+                                            .text_lg()
+                                            .font_semibold()
+                                            .text_color(accent())
+                                            .child(format!("{:.1}°C", sensor.celsius)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .truncate()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(sensor.label.clone()),
+                                    )
+                            })
+                            .when(hottest.is_none(), |column| {
+                                column.child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("Unavailable"),
+                                )
+                            }),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("GPU"),
+                            )
+                            .when_some(gpu, |column, gpu| {
+                                let utilization = gpu
+                                    .utilization_percent
+                                    .map(|value| format!("{value:.0}%"))
+                                    .unwrap_or_else(|| "Usage n/a".to_owned());
+                                let temperature = gpu
+                                    .temperature_celsius
+                                    .map(|value| format!("{value:.0}°C"))
+                                    .unwrap_or_else(|| "Temp n/a".to_owned());
+                                let vram = match (gpu.memory_used_bytes, gpu.memory_total_bytes) {
+                                    (Some(used), Some(total)) => format!(
+                                        "{} / {} VRAM",
+                                        format_decimal_bytes(used as f64),
+                                        format_decimal_bytes(total as f64)
+                                    ),
+                                    _ => "VRAM n/a".to_owned(),
+                                };
+                                column
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_medium()
+                                            .truncate()
+                                            .child(gpu.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(format!(
+                                                "{utilization} · {temperature} · {vram}"
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(gpu.source),
+                                    )
+                            })
+                            .when(gpu.is_none(), |column| {
+                                column.child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("Unavailable on this system"),
+                                )
+                            }),
+                    ),
             )
     }
 
@@ -951,7 +1107,13 @@ impl Render for Dashboard {
                             .child(self.render_memory_card(cx))
                             .child(self.render_network_card(cx)),
                     )
-                    .child(self.render_disk_overview(cx))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_4()
+                            .child(self.render_disk_overview(cx))
+                            .child(self.render_hardware_overview(cx)),
+                    )
                     .child(self.render_processes(cx)),
             )
     }

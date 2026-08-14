@@ -7,9 +7,11 @@ use std::{
 };
 
 use sysinfo::{
-    Disks, Networks, Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, Signal, System,
-    UpdateKind, Users,
+    Components, Disks, Networks, Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, Signal,
+    System, UpdateKind, Users,
 };
+
+use crate::hardware::{GpuSnapshot, collect_gpus};
 
 pub const HISTORY_CAPACITY: usize = 60;
 pub const FORCE_KILL_GRACE: Duration = Duration::from_secs(3);
@@ -21,16 +23,24 @@ pub struct MetricSnapshot {
     pub per_core_percent: Vec<f32>,
     pub memory_used: u64,
     pub memory_total: u64,
+    pub swap_used: u64,
+    pub swap_total: u64,
     pub download_bytes_per_second: f64,
     pub upload_bytes_per_second: f64,
     pub disk_read_bytes_per_second: f64,
     pub disk_write_bytes_per_second: f64,
     pub disks: Vec<DiskSnapshot>,
+    pub temperatures: Vec<TemperatureSnapshot>,
+    pub gpus: Vec<GpuSnapshot>,
 }
 
 impl MetricSnapshot {
     pub fn memory_percent(&self) -> f32 {
         percent(self.memory_used, self.memory_total)
+    }
+
+    pub fn swap_percent(&self) -> f32 {
+        percent(self.swap_used, self.swap_total)
     }
 }
 
@@ -53,6 +63,13 @@ pub struct DiskSnapshot {
     pub available_bytes: u64,
     pub read_bytes_per_second: f64,
     pub write_bytes_per_second: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TemperatureSnapshot {
+    pub label: String,
+    pub celsius: f32,
+    pub critical_celsius: Option<f32>,
 }
 
 impl DiskSnapshot {
@@ -141,6 +158,8 @@ pub struct SystemCollector {
     system: System,
     networks: Networks,
     disks: Disks,
+    components: Components,
+    gpus: Vec<GpuSnapshot>,
     users: Users,
     sequence: u64,
     last_sample: Instant,
@@ -154,11 +173,14 @@ impl SystemCollector {
         let mut networks = Networks::new_with_refreshed_list();
         networks.refresh(true);
         let disks = Disks::new_with_refreshed_list();
+        let components = Components::new_with_refreshed_list();
         let now = Instant::now();
         Self {
             system,
             networks,
             disks,
+            components,
+            gpus: Vec::new(),
             users: Users::new_with_refreshed_list(),
             sequence: 0,
             last_sample: now,
@@ -175,9 +197,11 @@ impl SystemCollector {
         self.system.refresh_memory();
         self.networks.refresh(true);
         self.disks.refresh(true);
+        self.components.refresh(true);
 
         self.sequence += 1;
         let processes = if self.sequence % 2 == 1 {
+            self.gpus = collect_gpus();
             let process_elapsed = now
                 .saturating_duration_since(self.last_process_sample)
                 .as_secs_f64();
@@ -240,6 +264,22 @@ impl SystemCollector {
         let disk_read_bytes_per_second = disks.iter().map(|disk| disk.read_bytes_per_second).sum();
         let disk_write_bytes_per_second =
             disks.iter().map(|disk| disk.write_bytes_per_second).sum();
+        let temperatures = self
+            .components
+            .list()
+            .iter()
+            .filter_map(|component| {
+                let celsius = component.temperature()?;
+                if !celsius.is_finite() {
+                    return None;
+                }
+                Some(TemperatureSnapshot {
+                    label: component.label().to_owned(),
+                    celsius,
+                    critical_celsius: component.critical().filter(|value| value.is_finite()),
+                })
+            })
+            .collect();
 
         PollUpdate {
             metrics: MetricSnapshot {
@@ -253,11 +293,15 @@ impl SystemCollector {
                     .collect(),
                 memory_used: self.system.used_memory(),
                 memory_total: self.system.total_memory(),
+                swap_used: self.system.used_swap(),
+                swap_total: self.system.total_swap(),
                 download_bytes_per_second: rate_per_second(received, elapsed),
                 upload_bytes_per_second: rate_per_second(transmitted, elapsed),
                 disk_read_bytes_per_second,
                 disk_write_bytes_per_second,
                 disks,
+                temperatures,
+                gpus: self.gpus.clone(),
             },
             processes,
         }
@@ -851,6 +895,14 @@ mod tests {
         assert_eq!(rate_per_second(1_000, 2.0), 500.0);
         assert_eq!(rate_per_second(1_000, 0.0), 0.0);
         assert_eq!(rate_per_second(1_000, f64::NAN), 0.0);
+
+        let metrics = MetricSnapshot {
+            swap_used: 512,
+            swap_total: 1_024,
+            ..MetricSnapshot::default()
+        };
+        assert_eq!(metrics.swap_percent(), 50.0);
+        assert_eq!(MetricSnapshot::default().swap_percent(), 0.0);
     }
 
     #[test]
