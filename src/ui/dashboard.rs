@@ -21,7 +21,7 @@ use smol::Timer;
 use crate::{
     state::{
         HistorySample, PollUpdate, ProcessHistorySample, ProcessIdentity, ProcessSnapshot,
-        SystemCollector, SystemStats, format_decimal_bytes, format_rate,
+        ProcessViewMode, SystemCollector, SystemStats, format_decimal_bytes, format_rate,
     },
     ui::processes::ProcessTableDelegate,
 };
@@ -735,13 +735,14 @@ impl Dashboard {
     }
 
     fn render_processes(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (total, visible, feedback, inspector) = {
+        let (total, visible, feedback, view_mode, inspector) = {
             let table = self.process_table.read(cx);
             let processes = table.delegate().processes();
             (
                 processes.total_count(),
                 processes.visible().len(),
                 processes.feedback().cloned(),
+                processes.view_mode(),
                 self.selected_process.and_then(|identity| {
                     processes.process(identity).cloned().map(|process| {
                         let history = processes
@@ -755,6 +756,8 @@ impl Dashboard {
         };
 
         let table_for_dismiss = self.process_table.clone();
+        let table_for_flat = self.process_table.clone();
+        let table_for_tree = self.process_table.clone();
         v_flex()
             .flex_1()
             .min_h(px(180.))
@@ -787,11 +790,59 @@ impl Dashboard {
                             ),
                     )
                     .child(
-                        Input::new(&self.search_input)
-                            .w(px(300.))
-                            .small()
-                            .cleanable(true)
-                            .prefix(Icon::new(IconName::Search)),
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(cx.theme().border)
+                                    .child(
+                                        Button::new("flat-process-view")
+                                            .label("Flat")
+                                            .small()
+                                            .ghost()
+                                            .when(view_mode == ProcessViewMode::Flat, |button| {
+                                                button.primary()
+                                            })
+                                            .on_click(move |_, _, cx| {
+                                                table_for_flat.update(cx, |table, cx| {
+                                                    table
+                                                        .delegate_mut()
+                                                        .processes_mut()
+                                                        .set_view_mode(ProcessViewMode::Flat);
+                                                    table.refresh(cx);
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("tree-process-view")
+                                            .label("Tree")
+                                            .small()
+                                            .ghost()
+                                            .when(view_mode == ProcessViewMode::Tree, |button| {
+                                                button.primary()
+                                            })
+                                            .on_click(move |_, _, cx| {
+                                                table_for_tree.update(cx, |table, cx| {
+                                                    table
+                                                        .delegate_mut()
+                                                        .processes_mut()
+                                                        .set_view_mode(ProcessViewMode::Tree);
+                                                    table.refresh(cx);
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                Input::new(&self.search_input)
+                                    .w(px(300.))
+                                    .small()
+                                    .cleanable(true)
+                                    .prefix(Icon::new(IconName::Search)),
+                            ),
                     ),
             )
             .when_some(feedback, |panel, feedback| {

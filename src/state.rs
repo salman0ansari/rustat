@@ -1,5 +1,6 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    cmp::Ordering,
+    collections::{HashMap, HashSet, VecDeque},
     fmt,
     net::IpAddr,
     time::{Duration, Instant},
@@ -74,6 +75,7 @@ pub struct ProcessIdentity {
 pub struct ProcessSnapshot {
     pub identity: ProcessIdentity,
     pub parent_pid: Option<u32>,
+    pub tree_depth: usize,
     pub name: String,
     pub command: String,
     pub executable: String,
@@ -273,6 +275,7 @@ impl SystemCollector {
                         start_time: process.start_time(),
                     },
                     parent_pid: process.parent().map(|pid| pid.as_u32()),
+                    tree_depth: 0,
                     name: process.name().to_string_lossy().into_owned(),
                     command: process
                         .cmd()
@@ -325,6 +328,13 @@ pub enum SortDirection {
     Descending,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProcessViewMode {
+    #[default]
+    Flat,
+    Tree,
+}
+
 #[derive(Clone, Debug)]
 pub struct InlineFeedback {
     pub message: String,
@@ -338,6 +348,7 @@ pub struct ProcessList {
     query: String,
     sort_column: SortColumn,
     sort_direction: SortDirection,
+    view_mode: ProcessViewMode,
     pending_termination: HashMap<ProcessIdentity, Instant>,
     history: HashMap<ProcessIdentity, VecDeque<ProcessHistorySample>>,
     refresh_sequence: u64,
@@ -359,6 +370,7 @@ impl ProcessList {
             query: String::new(),
             sort_column: SortColumn::Cpu,
             sort_direction: SortDirection::Descending,
+            view_mode: ProcessViewMode::Flat,
             pending_termination: HashMap::new(),
             history: HashMap::new(),
             refresh_sequence: 0,
@@ -414,6 +426,15 @@ impl ProcessList {
         self.sort_column = column;
         self.sort_direction = direction;
         self.rebuild_visible();
+    }
+
+    pub fn set_view_mode(&mut self, mode: ProcessViewMode) {
+        self.view_mode = mode;
+        self.rebuild_visible();
+    }
+
+    pub fn view_mode(&self) -> ProcessViewMode {
+        self.view_mode
     }
 
     pub fn visible(&self) -> &[ProcessSnapshot] {
@@ -480,32 +501,133 @@ impl ProcessList {
     }
 
     fn rebuild_visible(&mut self) {
-        self.visible = self
-            .source
-            .iter()
-            .filter(|process| {
-                self.query.is_empty() || process.name.to_lowercase().contains(&self.query)
-            })
-            .cloned()
-            .collect();
-
         let column = self.sort_column;
         let direction = self.sort_direction;
-        self.visible.sort_by(|left, right| {
-            let primary = match column {
-                SortColumn::Pid => left.identity.pid.cmp(&right.identity.pid),
-                SortColumn::Name => left.name.to_lowercase().cmp(&right.name.to_lowercase()),
-                SortColumn::Cpu => left.cpu_percent.total_cmp(&right.cpu_percent),
-                SortColumn::Memory => left.memory_bytes.cmp(&right.memory_bytes),
-                SortColumn::Status => left.status.cmp(&right.status),
-            };
-            let primary = match direction {
-                SortDirection::Ascending => primary,
-                SortDirection::Descending => primary.reverse(),
-            };
-            primary.then_with(|| left.identity.pid.cmp(&right.identity.pid))
+        match self.view_mode {
+            ProcessViewMode::Flat => {
+                self.visible = self
+                    .source
+                    .iter()
+                    .filter(|process| {
+                        self.query.is_empty() || process.name.to_lowercase().contains(&self.query)
+                    })
+                    .cloned()
+                    .map(|mut process| {
+                        process.tree_depth = 0;
+                        process
+                    })
+                    .collect();
+                self.visible
+                    .sort_by(|left, right| compare_processes(left, right, column, direction));
+            }
+            ProcessViewMode::Tree => {
+                self.visible = build_process_tree(
+                    &self.source,
+                    &self.query,
+                    self.sort_column,
+                    self.sort_direction,
+                );
+            }
+        }
+    }
+}
+
+fn compare_processes(
+    left: &ProcessSnapshot,
+    right: &ProcessSnapshot,
+    column: SortColumn,
+    direction: SortDirection,
+) -> Ordering {
+    let primary = match column {
+        SortColumn::Pid => left.identity.pid.cmp(&right.identity.pid),
+        SortColumn::Name => left.name.to_lowercase().cmp(&right.name.to_lowercase()),
+        SortColumn::Cpu => left.cpu_percent.total_cmp(&right.cpu_percent),
+        SortColumn::Memory => left.memory_bytes.cmp(&right.memory_bytes),
+        SortColumn::Status => left.status.cmp(&right.status),
+    };
+    let primary = match direction {
+        SortDirection::Ascending => primary,
+        SortDirection::Descending => primary.reverse(),
+    };
+    primary.then_with(|| left.identity.pid.cmp(&right.identity.pid))
+}
+
+fn build_process_tree(
+    processes: &[ProcessSnapshot],
+    query: &str,
+    column: SortColumn,
+    direction: SortDirection,
+) -> Vec<ProcessSnapshot> {
+    let by_pid = processes
+        .iter()
+        .map(|process| (process.identity.pid, process))
+        .collect::<HashMap<_, _>>();
+    let mut included = HashSet::new();
+    for process in processes
+        .iter()
+        .filter(|process| query.is_empty() || process.name.to_lowercase().contains(query))
+    {
+        let mut cursor = Some(process.identity.pid);
+        let mut chain = HashSet::new();
+        while let Some(pid) = cursor {
+            if !chain.insert(pid) {
+                break;
+            }
+            included.insert(pid);
+            cursor = by_pid.get(&pid).and_then(|process| process.parent_pid);
+        }
+    }
+
+    let mut children: HashMap<Option<u32>, Vec<u32>> = HashMap::new();
+    for pid in &included {
+        let parent = by_pid
+            .get(pid)
+            .and_then(|process| process.parent_pid)
+            .filter(|parent| *parent != *pid && included.contains(parent));
+        children.entry(parent).or_default().push(*pid);
+    }
+    for siblings in children.values_mut() {
+        siblings.sort_by(|left, right| {
+            compare_processes(by_pid[left], by_pid[right], column, direction)
         });
     }
+
+    fn append_subtree(
+        pid: u32,
+        depth: usize,
+        by_pid: &HashMap<u32, &ProcessSnapshot>,
+        children: &HashMap<Option<u32>, Vec<u32>>,
+        visited: &mut HashSet<u32>,
+        output: &mut Vec<ProcessSnapshot>,
+    ) {
+        if !visited.insert(pid) {
+            return;
+        }
+        if let Some(process) = by_pid.get(&pid) {
+            let mut process = (*process).clone();
+            process.tree_depth = depth;
+            output.push(process);
+        }
+        if let Some(child_pids) = children.get(&Some(pid)) {
+            for child in child_pids {
+                append_subtree(*child, depth + 1, by_pid, children, visited, output);
+            }
+        }
+    }
+
+    let mut output = Vec::with_capacity(included.len());
+    let mut visited = HashSet::new();
+    for root in children.get(&None).into_iter().flatten() {
+        append_subtree(*root, 0, &by_pid, &children, &mut visited, &mut output);
+    }
+
+    let mut disconnected = included.into_iter().collect::<Vec<_>>();
+    disconnected
+        .sort_by(|left, right| compare_processes(by_pid[left], by_pid[right], column, direction));
+    for pid in disconnected {
+        append_subtree(pid, 0, &by_pid, &children, &mut visited, &mut output);
+    }
+    output
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -660,6 +782,7 @@ mod tests {
                 start_time: u64::from(pid),
             },
             parent_pid: None,
+            tree_depth: 0,
             name: name.to_owned(),
             command: name.to_owned(),
             executable: format!("/usr/bin/{name}"),
@@ -821,6 +944,71 @@ mod tests {
             );
         }
         assert_eq!(list.source[0].cpu_percent, 200.0);
+    }
+
+    #[test]
+    fn tree_view_preserves_hierarchy_and_sorts_siblings() {
+        let root = process(1, "init", 1.0, 10, "Sleeping");
+        let mut busy_child = process(2, "busy", 9.0, 20, "Running");
+        busy_child.parent_pid = Some(1);
+        let mut quiet_child = process(3, "quiet", 2.0, 30, "Sleeping");
+        quiet_child.parent_pid = Some(1);
+        let mut leaf = process(4, "leaf", 4.0, 40, "Running");
+        leaf.parent_pid = Some(2);
+
+        let mut list = ProcessList::new(999);
+        list.replace(vec![quiet_child, leaf, root, busy_child], Instant::now());
+        list.set_sort(SortColumn::Cpu, SortDirection::Descending);
+        list.set_view_mode(ProcessViewMode::Tree);
+
+        assert_eq!(
+            list.visible()
+                .iter()
+                .map(|process| (process.identity.pid, process.tree_depth))
+                .collect::<Vec<_>>(),
+            vec![(1, 0), (2, 1), (4, 2), (3, 1)]
+        );
+    }
+
+    #[test]
+    fn tree_filter_keeps_matching_process_ancestors() {
+        let root = process(1, "init", 1.0, 10, "Sleeping");
+        let mut child = process(2, "shell", 2.0, 20, "Sleeping");
+        child.parent_pid = Some(1);
+        let mut leaf = process(3, "MyWorker", 3.0, 30, "Running");
+        leaf.parent_pid = Some(2);
+        let unrelated = process(9, "other", 9.0, 90, "Running");
+        let mut list = ProcessList::new(999);
+        list.replace(vec![root, child, leaf, unrelated], Instant::now());
+        list.set_view_mode(ProcessViewMode::Tree);
+        list.set_query("WORK");
+
+        assert_eq!(
+            list.visible()
+                .iter()
+                .map(|process| process.identity.pid)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+    }
+
+    #[test]
+    fn tree_view_handles_parent_cycles_without_duplicates() {
+        let mut first = process(1, "first", 1.0, 10, "Running");
+        first.parent_pid = Some(2);
+        let mut second = process(2, "second", 2.0, 20, "Running");
+        second.parent_pid = Some(1);
+        let mut list = ProcessList::new(999);
+        list.replace(vec![first, second], Instant::now());
+        list.set_view_mode(ProcessViewMode::Tree);
+
+        let pids = list
+            .visible()
+            .iter()
+            .map(|process| process.identity.pid)
+            .collect::<HashSet<_>>();
+        assert_eq!(pids, HashSet::from([1, 2]));
+        assert_eq!(list.visible().len(), 2);
     }
 
     #[test]

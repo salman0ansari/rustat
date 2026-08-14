@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use gpui::{
     App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Styled as _, Window,
-    div, prelude::FluentBuilder as _,
+    div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
@@ -188,9 +188,14 @@ impl TableDelegate for ProcessTableDelegate {
                 .child(process.identity.pid.to_string())
                 .into_any_element(),
             COL_NAME => div()
+                .pl(px((process.tree_depth as f32) * 16.))
                 .text_sm()
                 .truncate()
-                .child(process.name)
+                .child(if process.tree_depth > 0 {
+                    format!("↳ {}", process.name)
+                } else {
+                    process.name
+                })
                 .into_any_element(),
             COL_CPU => div()
                 .text_sm()
