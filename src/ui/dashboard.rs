@@ -60,6 +60,55 @@ enum MainView {
     Connections,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct FrameReport {
+    fps: f64,
+    average_ms: f64,
+    p95_ms: f64,
+}
+
+#[derive(Debug, Default)]
+struct FrameDiagnostics {
+    last_frame: Option<Instant>,
+    frame_times_ms: VecDeque<f64>,
+}
+
+impl FrameDiagnostics {
+    fn record(&mut self, now: Instant) -> FrameReport {
+        if let Some(previous) = self.last_frame {
+            let elapsed = now.saturating_duration_since(previous).as_secs_f64() * 1_000.0;
+            if elapsed.is_finite() && elapsed > 0.0 && elapsed < 250.0 {
+                if self.frame_times_ms.len() == 120 {
+                    self.frame_times_ms.pop_front();
+                }
+                self.frame_times_ms.push_back(elapsed);
+            }
+        }
+        self.last_frame = Some(now);
+        self.report()
+    }
+
+    fn reset(&mut self) {
+        self.last_frame = None;
+        self.frame_times_ms.clear();
+    }
+
+    fn report(&self) -> FrameReport {
+        if self.frame_times_ms.is_empty() {
+            return FrameReport::default();
+        }
+        let average_ms = self.frame_times_ms.iter().sum::<f64>() / self.frame_times_ms.len() as f64;
+        let mut sorted = self.frame_times_ms.iter().copied().collect::<Vec<_>>();
+        sorted.sort_by(f64::total_cmp);
+        let p95_index = ((sorted.len() - 1) as f64 * 0.95).round() as usize;
+        FrameReport {
+            fps: 1_000.0 / average_ms,
+            average_ms,
+            p95_ms: sorted[p95_index],
+        }
+    }
+}
+
 fn accent() -> Hsla {
     rgb(0xc96b35).into()
 }
@@ -87,6 +136,8 @@ pub struct Dashboard {
     selected_process: Option<ProcessIdentity>,
     copied_process: Option<ProcessIdentity>,
     history_paused: bool,
+    show_render_diagnostics: bool,
+    frame_diagnostics: FrameDiagnostics,
     alerts_enabled: bool,
     alert_thresholds: AlertThresholds,
     alert_evaluator: AlertEvaluator,
@@ -120,6 +171,7 @@ impl Dashboard {
             .into_iter()
             .filter_map(ProcessIdentity::from_storage_key)
             .collect::<Vec<_>>();
+        let show_render_diagnostics = settings.get_bool("developer.render_diagnostics");
         let search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Search · cpu>20 ram>500 status:running")
         });
@@ -202,6 +254,8 @@ impl Dashboard {
             selected_process: None,
             copied_process: None,
             history_paused: false,
+            show_render_diagnostics,
+            frame_diagnostics: FrameDiagnostics::default(),
             alerts_enabled: true,
             alert_thresholds: AlertThresholds::recommended(),
             alert_evaluator: AlertEvaluator::default(),
@@ -470,6 +524,23 @@ impl Dashboard {
         cx.notify();
     }
 
+    fn set_render_diagnostics(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.show_render_diagnostics = enabled;
+        self.frame_diagnostics.reset();
+        self.settings
+            .set_bool("developer.render_diagnostics", enabled);
+        if let Err(error) = self.settings.save() {
+            self.process_table.update(cx, |table, cx| {
+                table
+                    .delegate_mut()
+                    .processes_mut()
+                    .mark_error(format!("Could not save the developer setting: {error}"));
+                cx.notify();
+            });
+        }
+        cx.notify();
+    }
+
     fn bottleneck_report(&self, cx: &App) -> BottleneckReport {
         let table = self.process_table.read(cx);
         evaluate_bottleneck(self.stats.latest(), table.delegate().processes().source())
@@ -602,6 +673,7 @@ impl Dashboard {
     fn open_process_columns_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let dashboard = cx.entity().clone();
         let process_table = self.process_table.clone();
+        let render_diagnostics = self.show_render_diagnostics;
         window.open_dialog(cx, move |dialog, _, cx| {
             let (active, matching_layout) = {
                 let table = process_table.read(cx);
@@ -667,6 +739,31 @@ impl Dashboard {
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
                                     .child("Name and Action are always shown for safety."),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .child(div().font_semibold().child("Developer"))
+                            .child(
+                                Checkbox::new("render-diagnostics")
+                                    .label("Show FPS and frame-time overlay")
+                                    .checked(render_diagnostics)
+                                    .on_click({
+                                        let dashboard = dashboard.clone();
+                                        move |checked: &bool, _, cx| {
+                                            dashboard.update(cx, |dashboard, cx| {
+                                                dashboard
+                                                    .set_render_diagnostics(*checked, cx);
+                                            });
+                                        }
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Disabled by default. Enabling it requests continuous animation frames for accurate timing."),
                             ),
                     ),
             )
@@ -2267,6 +2364,10 @@ fn format_alert_event(event: &AlertEvent) -> String {
 
 impl Render for Dashboard {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let frame_report = self.show_render_diagnostics.then(|| {
+            window.request_animation_frame();
+            self.frame_diagnostics.record(Instant::now())
+        });
         let recorder_state = self.recorder.state();
         // This gpui-component revision leaves modal layers to the application view.
         // Mounting them here makes dialogs and sheets visible above dashboard content.
@@ -2282,6 +2383,7 @@ impl Render for Dashboard {
         });
         v_flex()
             .size_full()
+            .relative()
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_toggle_history))
             .on_action(cx.listener(Self::on_toggle_hud))
@@ -2464,6 +2566,48 @@ impl Render for Dashboard {
                         MainView::Connections => self.render_connections(cx).into_any_element(),
                     }),
             )
+            .when_some(frame_report, |dashboard, report| {
+                dashboard.child(
+                    v_flex()
+                        .absolute()
+                        .right_3()
+                        .bottom_3()
+                        .px_3()
+                        .py_2()
+                        .gap_1()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().background.opacity(0.94))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(if report.p95_ms > 33.3 {
+                                            cx.theme().danger
+                                        } else {
+                                            accent()
+                                        })
+                                        .child(format!("{:.0} FPS", report.fps)),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!("avg {:.1} ms", report.average_ms)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!("p95 {:.1} ms · 120-frame window", report.p95_ms)),
+                        ),
+                )
+            })
             .children(sheet_layer)
             .children(dialog_layer)
     }
@@ -2471,8 +2615,25 @@ impl Render for Dashboard {
 
 #[cfg(test)]
 mod tests {
-    use super::format_process_details;
+    use super::{FrameDiagnostics, format_process_details};
     use crate::state::{ProcessIdentity, ProcessSnapshot};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn render_diagnostics_report_a_bounded_frame_window() {
+        let mut diagnostics = FrameDiagnostics::default();
+        let start = Instant::now();
+        diagnostics.record(start);
+        for frame in 1..=150 {
+            diagnostics.record(start + Duration::from_millis(frame * 16));
+        }
+        let report = diagnostics.report();
+        assert_eq!(diagnostics.frame_times_ms.len(), 120);
+        assert!((report.fps - 62.5).abs() < 0.01);
+        assert!((report.p95_ms - 16.0).abs() < 0.01);
+        diagnostics.reset();
+        assert_eq!(diagnostics.report().fps, 0.0);
+    }
 
     #[test]
     fn copied_process_details_include_identity_and_diagnostics() {

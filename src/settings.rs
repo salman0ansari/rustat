@@ -45,6 +45,16 @@ impl SettingsStore {
         );
     }
 
+    pub fn get_bool(&self, key: &str) -> bool {
+        self.values
+            .get(key)
+            .is_some_and(|value| matches!(value.as_str(), "true" | "1" | "yes"))
+    }
+
+    pub fn set_bool(&mut self, key: &str, value: bool) {
+        self.values.insert(key.to_owned(), value.to_string());
+    }
+
     pub fn save(&self) -> io::Result<()> {
         let Some(path) = &self.path else {
             return Ok(());
@@ -134,5 +144,15 @@ mod tests {
             vec!["pid", "name", "cpu"]
         );
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn booleans_round_trip_and_default_to_false() {
+        let mut store = SettingsStore::default();
+        assert!(!store.get_bool("developer.render_diagnostics"));
+        store.set_bool("developer.render_diagnostics", true);
+        assert!(store.get_bool("developer.render_diagnostics"));
+        store.set_bool("developer.render_diagnostics", false);
+        assert!(!store.get_bool("developer.render_diagnostics"));
     }
 }
