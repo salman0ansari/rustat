@@ -15,6 +15,14 @@ GPU-accelerated dashboard.
 - Aggregate non-loopback download and upload rates with a two-series chart
 - Aggregate disk read/write throughput, a 60-second chart, and mounted-storage
   capacity
+- Linux PSI pressure monitoring for CPU, memory, and I/O, including a shared
+  60-second graph of `avg10` stalled-time percentages
+- Balanced and sensitive alert profiles with warning/critical thresholds,
+  hysteresis, and a bounded transition history
+- Pauseable chart history that keeps live values, alert evaluation, and
+  recording active while the graphs are frozen
+- Bounded metric-session recording with pause/resume controls and native CSV
+  export on stop
 - Linux temperature sensors and best-effort Intel, AMD, and NVIDIA GPU usage,
   temperature, and VRAM reporting
 - Virtualized process table with name filtering and sortable PID, name, CPU,
@@ -72,6 +80,20 @@ cargo build --release --locked
 
 The deployable executable is then available at `target/release/rustat`.
 
+### Live controls
+
+- **Pause / Resume** freezes or resumes all rolling graph histories.
+- **Alerts** opens threshold presets and recent warning, escalation,
+  de-escalation, and recovery events.
+- **Record** starts a bounded in-memory session; **Pause rec** temporarily
+  suspends capture, and **Stop & save** opens a native CSV save dialog.
+- `Ctrl+Space` toggles graph history, `Ctrl+R` starts/stops recording,
+  `Ctrl+Shift+A` opens alerts, and `Ctrl+F` focuses process search.
+
+Recording does not write continuously to disk. Rustat retains up to 86,400
+one-second samples in memory (about 24 hours), reports dropped samples if that
+limit is exceeded, and writes the CSV only after you choose **Stop & save**.
+
 Process CPU uses Linux `top` semantics: 100% is one fully occupied logical
 core. A multithreaded process can therefore exceed 100% (for example, 211%
 means roughly 2.11 cores). The overall CPU card remains normalized to 0–100%.
@@ -127,9 +149,13 @@ and the new tag, with links to each commit and a full comparison link.
   the background `sysinfo` collector, and the isolated process-signal boundary.
 - `src/hardware.rs` contains best-effort Linux GPU discovery and parsers without
   making hardware-specific tools mandatory.
+- `src/psi.rs` parses Linux `/proc/pressure` counters and degrades cleanly on
+  kernels where PSI is unavailable.
+- `src/recording.rs` owns alert thresholds and hysteresis, transition events,
+  bounded recording state, and CSV serialization.
 - `src/ui/dashboard.rs` schedules one-second background polls and renders the
-  metric cards, charts, hardware row, process inspector, search field, and main
-  layout.
+  metric cards, pressure graph, recording and alert controls, hardware row,
+  process inspector, search field, and main layout.
 - `src/ui/processes.rs` implements the virtual table delegate, sorting, process
   actions, confirmations, and asynchronous signal results.
 

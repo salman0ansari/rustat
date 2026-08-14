@@ -921,7 +921,7 @@ impl Dashboard {
                                     .unwrap_or_else(|| "Temp n/a".to_owned());
                                 let vram = match (gpu.memory_used_bytes, gpu.memory_total_bytes) {
                                     (Some(used), Some(total)) => format!(
-                                        "{} / {} VRAM",
+                                        "{} / {}",
                                         format_decimal_bytes(used as f64),
                                         format_decimal_bytes(total as f64)
                                     ),
@@ -933,23 +933,21 @@ impl Dashboard {
                                             .text_sm()
                                             .font_medium()
                                             .truncate()
-                                            .child(gpu.name.clone()),
+                                            .child(compact_gpu_name(&gpu.name)),
                                     )
                                     .child(
                                         div()
                                             .text_xs()
                                             .truncate()
                                             .text_color(cx.theme().muted_foreground)
-                                            .child(format!(
-                                                "{utilization} · {temperature} · {vram}"
-                                            )),
+                                            .child(format!("{utilization} · {temperature}")),
                                     )
                                     .child(
                                         div()
                                             .text_xs()
                                             .truncate()
                                             .text_color(cx.theme().muted_foreground)
-                                            .child(gpu.source),
+                                            .child(vram),
                                     )
                             })
                             .when(gpu.is_none(), |column| {
@@ -1030,16 +1028,7 @@ impl Dashboard {
                     .border_b_1()
                     .border_color(cx.theme().border)
                     .child(Icon::new(IconName::PanelBottomOpen).text_color(accent()))
-                    .child(div().font_medium().child("System Pressure"))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .truncate()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("stalled time · avg10"),
-                    ),
+                    .child(div().font_medium().child("System Pressure")),
             )
             .child(
                 v_flex()
@@ -1475,6 +1464,14 @@ impl Dashboard {
                     }),
             )
     }
+}
+
+fn compact_gpu_name(name: &str) -> String {
+    ["NVIDIA GeForce ", "AMD Radeon ", "Intel(R) "]
+        .into_iter()
+        .find_map(|prefix| name.strip_prefix(prefix))
+        .unwrap_or(name)
+        .to_owned()
 }
 
 fn format_duration(seconds: u64) -> String {
